@@ -19,16 +19,19 @@ st.set_page_config(
 )
 
 st.title("🛡️ AI/ML Edge Vision Safety Camera System")
-st.caption("Real-Time Human Safety, PPE, Ergonomics, Fire/Steam & Electrical Hazard Monitoring")
+st.caption("Real-Time Human Safety, PPE, Ergonomics, BBS, Fire/Steam & Electrical Hazard Monitoring")
 
 # --- LOAD AI MODELS (CACHED) ---
 @st.cache_resource
 def load_models():
-    det_model = YOLO("yolov8n.pt")        # Person & Cell Phone detection
-    pose_model = YOLO("yolov8n-pose.pt")  # Skeleton for Ergonomics & Man-Down
+    det_model = YOLO("yolov8n.pt")        # Person, Phone, Food/Drink
+    pose_model = YOLO("yolov8n-pose.pt")  # Skeleton for Ergonomics, Sleepy, Sleeping, Smoking
     return det_model, pose_model
 
 det_model, pose_model = load_models()
+
+# Food & drink COCO labels for Eating detection
+FOOD_ITEMS = {"bottle", "cup", "banana", "apple", "sandwich", "orange", "donut", "cake", "pizza", "bowl", "fork", "spoon"}
 
 # --- BROWSER SOUND ALARM (WEB AUDIO API) ---
 def play_alarm_sound(sound_placeholder):
@@ -59,14 +62,19 @@ def play_alarm_sound(sound_placeholder):
 st.sidebar.header("1. Input Source")
 input_mode = st.sidebar.radio(
     "Select Feed:",
-    ["Live Browser Video (Webcam / Mobile)", "Upload Video Clip", "Live CCTV / RTSP (Local PC)"]
+    [
+        "Live Browser Video (Webcam / Mobile)",
+        "Browser Camera Snapshot (Photo)",
+        "Upload Video Clip",
+        "Live CCTV / RTSP (Local PC)"
+    ]
 )
 
 st.sidebar.header("2. Active Safety Modules")
 mod_ppe = st.sidebar.checkbox("1. General PPE (Helmet/Vest)", value=True)
 mod_fire = st.sidebar.checkbox("2. Fire, Smoke & Steam Leak", value=True)
 mod_ergo = st.sidebar.checkbox("3. Ergonomics (Spine Bend)", value=True)
-mod_bbs = st.sidebar.checkbox("4. Behavior Safety (Phone / Man-Down)", value=True)
+mod_bbs = st.sidebar.checkbox("4. Behavior Safety (Mobile, Sleepy/Sleeping, Smoking, Eating)", value=True)
 mod_elec_zone = st.sidebar.checkbox("5. Electrical Live-Zone Geofence", value=True)
 mod_elec_ppe = st.sidebar.checkbox("6. Electrical PPE Gate Check", value=False)
 mod_arc = st.sidebar.checkbox("7. Arc Flash Protection", value=True)
@@ -76,7 +84,7 @@ enable_sound = st.sidebar.checkbox("🔊 Enable Sound Alarm", value=True)
 zone_x_pct = st.sidebar.slider("Live Zone / Arc Boundary X (%)", 50, 90, 65)
 
 st.sidebar.header("4. Optional Custom Model")
-custom_model_file = st.sidebar.file_uploader("Upload Custom PPE/Fire (.pt)", type=["pt"])
+custom_model_file = st.sidebar.file_uploader("Upload Custom PPE/Smoking/Fire (.pt)", type=["pt"])
 custom_model = None
 if custom_model_file is not None:
     tfile_m = tempfile.NamedTemporaryFile(delete=False, suffix=".pt")
@@ -96,10 +104,10 @@ def process_frame(frame, prev_brightness, cfg):
         cv2.rectangle(overlay, (zone_x, 0), (w, h), (0, 0, 255), -1)
         cv2.addWeighted(overlay, 0.18, frame, 0.82, 0, frame)
         cv2.line(frame, (zone_x, 0), (zone_x, h), (0, 0, 255), 3)
-        cv2.putText(frame, "LIVE / ARC-FLASH BOUNDARY", (zone_x + 10, 35),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 0, 255), 2)
+        cv2.putText(frame, "LIVE / ARC-FLASH BOUNDARY", (zone_x + 10, 65),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 255), 2)
 
-    # 1. Object Detection (Persons & Cell Phones)
+    # 1. Object Detection (Persons, Cell Phones, Eating/Drinking)
     det_results = det_model(frame, conf=0.4, verbose=False)[0]
     for box in det_results.boxes:
         cls_id = int(box.cls[0])
@@ -109,9 +117,16 @@ def process_frame(frame, prev_brightness, cfg):
         # Module 4: BBS - Cell Phone Usage
         if cfg["mod_bbs"] and label == "cell phone":
             cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 165, 255), 2)
-            cv2.putText(frame, "UNSAFE: PHONE USE", (x1, max(20, y1 - 8)),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 165, 255), 2)
-            alerts.append("BBS Violation: Mobile Phone Detected")
+            cv2.putText(frame, "BBS: USING MOBILE", (x1, max(45, y1 - 8)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 165, 255), 2)
+            alerts.append("BBS: Using Mobile Phone")
+
+        # Module 4: BBS - Eating / Drinking
+        if cfg["mod_bbs"] and label in FOOD_ITEMS:
+            cv2.rectangle(frame, (x1, y1), (x2, y2), (255, 140, 0), 2)
+            cv2.putText(frame, f"BBS: EATING ({label})", (x1, max(45, y1 - 8)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 140, 0), 2)
+            alerts.append(f"BBS: Eating/Drinking ({label})")
 
         # Person Checks
         if label == "person":
@@ -121,9 +136,9 @@ def process_frame(frame, prev_brightness, cfg):
             # Module 5: Electrical Live-Zone Breach
             if cfg["mod_elec_zone"] and cx > zone_x:
                 box_color = (0, 0, 255)
-                alerts.append("CRITICAL: Live Electrical Zone / MAD Breach!")
-                cv2.putText(frame, "MAD BREACH!", (x1, max(20, y1 - 10)),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
+                alerts.append("CRITICAL: Live Zone / MAD Breach!")
+                cv2.putText(frame, "MAD BREACH!", (x1, max(45, y1 - 10)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 0, 255), 2)
 
             # Module 1 & 6: Demo PPE Heuristic (if no custom .pt uploaded)
             if (cfg["mod_ppe"] or cfg["mod_elec_ppe"]) and cfg["custom_model"] is None:
@@ -134,14 +149,14 @@ def process_frame(frame, prev_brightness, cfg):
                     bright_mask = cv2.inRange(hsv_head, (0, 70, 140), (180, 255, 255))
                     helmet_ratio = np.sum(bright_mask > 0) / (head_roi.shape[0] * head_roi.shape[1])
                     if helmet_ratio < 0.12:
-                        tag = "NO ARC HOOD/PPE" if cfg["mod_elec_ppe"] else "NO HELMET (Check)"
+                        tag = "NO ARC HOOD/PPE" if cfg["mod_elec_ppe"] else "NO HELMET"
                         cv2.putText(frame, tag, (x1, min(h - 10, y2 - 10)),
                                     cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 140, 255), 2)
                         alerts.append(f"PPE Alert: {tag}")
 
             cv2.rectangle(frame, (x1, y1), (x2, y2), box_color, 2)
 
-    # 2. Pose Estimation (Ergonomics & Man-Down — No Face Blurring)
+    # 2. Pose Estimation (Ergonomics, Sleepy, Sleeping, Smoking — NO Face Blurring)
     if cfg["mod_ergo"] or cfg["mod_bbs"]:
         pose_results = pose_model(frame, conf=0.4, verbose=False)[0]
         if pose_results.keypoints is not None:
@@ -150,24 +165,49 @@ def process_frame(frame, prev_brightness, cfg):
                 if len(kp) < 13:
                     continue
 
+                # Shoulders (5,6) and Hips (11,12)
                 if kp[5][2] > 0.3 and kp[6][2] > 0.3 and kp[11][2] > 0.3 and kp[12][2] > 0.3:
                     sh_x, sh_y = (kp[5][0] + kp[6][0]) / 2, (kp[5][1] + kp[6][1]) / 2
                     hip_x, hip_y = (kp[11][0] + kp[12][0]) / 2, (kp[11][1] + kp[12][1]) / 2
+                    torso_len = math.hypot(sh_x - hip_x, sh_y - hip_y) + 1e-6
                     angle = math.degrees(math.atan2(abs(sh_x - hip_x), abs(sh_y - hip_y) + 1e-6))
 
                     line_color = (0, 255, 0)
+                    # Sleeping / Lying Down / Man-Down
                     if cfg["mod_bbs"] and angle > 68:
                         line_color = (0, 0, 255)
-                        alerts.append("EMERGENCY: Man-Down / Fall Detected!")
-                        cv2.putText(frame, "MAN-DOWN ALERT!", (int(sh_x), int(sh_y) - 15),
-                                    cv2.FONT_HERSHEY_SIMPLEX, 0.75, (0, 0, 255), 2)
+                        alerts.append("BBS EMERGENCY: Sleeping / Man-Down!")
+                        cv2.putText(frame, "SLEEPING / MAN-DOWN!", (int(sh_x), max(45, int(sh_y) - 15)),
+                                    cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 0, 255), 2)
+                    # Ergonomics Spine Bend
                     elif cfg["mod_ergo"] and angle > 42:
                         line_color = (0, 165, 255)
-                        alerts.append(f"Ergonomics Risk: High Spine Bend ({int(angle)} deg)")
-                        cv2.putText(frame, f"BAD POSTURE ({int(angle)} deg)", (int(sh_x), int(sh_y) - 10),
+                        alerts.append(f"Ergonomics: High Spine Bend ({int(angle)} deg)")
+                        cv2.putText(frame, f"BAD POSTURE ({int(angle)} deg)", (int(sh_x), max(45, int(sh_y) - 10)),
                                     cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 165, 255), 2)
 
                     cv2.line(frame, (int(sh_x), int(sh_y)), (int(hip_x), int(hip_y)), line_color, 3)
+
+                    # Sleepy / Nodding Off (Nose drops down near or below shoulder line)
+                    if cfg["mod_bbs"] and kp[0][2] > 0.3 and angle <= 42:
+                        nose_x, nose_y = kp[0][0], kp[0][1]
+                        if (sh_y - nose_y) < (torso_len * 0.12):
+                            alerts.append("BBS: Sleepy / Drowsy Posture")
+                            cv2.putText(frame, "SLEEPY / NODDING OFF", (int(nose_x) - 40, max(45, int(nose_y) - 15)),
+                                        cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 165, 255), 2)
+
+                # Cigarette / Smoking Heuristic (Wrist 9 or 10 held right near Nose/Mouth 0)
+                if cfg["mod_bbs"] and kp[0][2] > 0.3:
+                    nose_x, nose_y = kp[0][0], kp[0][1]
+                    for wrist_idx in (9, 10):
+                        if kp[wrist_idx][2] > 0.3:
+                            wx, wy = kp[wrist_idx][0], kp[wrist_idx][1]
+                            dist = math.hypot(wx - nose_x, wy - nose_y)
+                            if dist < 45:
+                                alerts.append("BBS: Possible Smoking / Hand-to-Mouth")
+                                cv2.putText(frame, "CHECK: SMOKING / CIGARETTE", (int(nose_x) - 40, min(h - 10, int(nose_y) + 25)),
+                                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 100, 255), 2)
+                                break
 
     # 3. Module 2: Fire & Smoke/Steam Heuristic
     if cfg["mod_fire"]:
@@ -176,8 +216,6 @@ def process_frame(frame, prev_brightness, cfg):
         fire_ratio = np.sum(fire_mask > 0) / (h * w)
         if fire_ratio > 0.015:
             alerts.append("CRITICAL: Open Flame / Fire Detected!")
-            cv2.putText(frame, "FIRE DETECTED!", (20, 45),
-                        cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 255), 3)
 
     # 4. Module 7: Arc Flash Sudden Brightness Spike
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
@@ -185,8 +223,6 @@ def process_frame(frame, prev_brightness, cfg):
     if cfg["mod_arc"] and prev_brightness is not None:
         if (curr_brightness - prev_brightness) > 45 and curr_brightness > 200:
             alerts.append("EMERGENCY: Arc Flash Event Detected!")
-            cv2.putText(frame, "ARC FLASH DETECTED!", (20, 85),
-                        cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 255), 3)
 
     # 5. Custom Uploaded Model (if provided)
     if cfg["custom_model"] is not None:
@@ -194,12 +230,23 @@ def process_frame(frame, prev_brightness, cfg):
         frame = c_res.plot()
         for box in c_res.boxes:
             cname = cfg["custom_model"].names[int(box.cls[0])]
-            if "no" in cname.lower() or "fire" in cname.lower() or "smoke" in cname.lower():
+            if any(k in cname.lower() for k in ["no", "fire", "smoke", "cigarette", "sleep", "phone", "eat"]):
                 alerts.append(f"Custom AI Alert: {cname}")
 
-    return frame, list(set(alerts)), curr_brightness
+    alerts = list(set(alerts))
 
-# Current configuration dictionary
+    # Draw Top Status Bar Directly on Frame (Visible in Live Video)
+    if alerts:
+        cv2.rectangle(frame, (0, 0), (w, 34), (0, 0, 200), -1)
+        banner_text = "ALERT: " + " | ".join(alerts)[:85]
+        cv2.putText(frame, banner_text, (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
+    else:
+        cv2.rectangle(frame, (0, 0), (w, 34), (0, 150, 0), -1)
+        cv2.putText(frame, "STATUS: ALL SAFETY PARAMETERS NORMAL", (10, 24),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
+
+    return frame, alerts, curr_brightness
+
 current_cfg = {
     "mod_ppe": mod_ppe,
     "mod_fire": mod_fire,
@@ -227,54 +274,63 @@ if "alert_logs" not in st.session_state:
 
 # --- MODE 1: LIVE BROWSER VIDEO (WEBRTC) ---
 if input_mode == "Live Browser Video (Webcam / Mobile)":
+    st.info("Click **START** below and allow camera permission. If your corporate/plant Wi-Fi blocks live WebRTC video, use **Browser Camera Snapshot (Photo)** or **Upload Video Clip**.")
+
     class SafetyVideoProcessor(VideoProcessorBase):
         def __init__(self):
             self.prev_brightness = None
-            self.latest_alerts = []
             self.cfg = current_cfg
 
         def recv(self, frame):
             img = frame.to_ndarray(format="bgr24")
             img = cv2.resize(img, (640, 360))
-            annotated, alerts, self.prev_brightness = process_frame(img, self.prev_brightness, self.cfg)
-            self.latest_alerts = alerts
+            annotated, _, self.prev_brightness = process_frame(img, self.prev_brightness, self.cfg)
             return av.VideoFrame.from_ndarray(annotated, format="bgr24")
 
-    rtc_config = RTCConfiguration({"iceServers": [{"urls": ["stun:stun.l.google.com:19302"]}]})
+    rtc_config = RTCConfiguration({
+        "iceServers": [
+            {"urls": ["stun:stun.l.google.com:19302"]},
+            {"urls": ["stun:stun1.l.google.com:19302"]},
+            {"urls": ["stun:stun2.l.google.com:19302"]},
+        ]
+    })
 
     with col1:
         ctx = webrtc_streamer(
             key="safety-live-cam",
             video_processor_factory=SafetyVideoProcessor,
             rtc_configuration=rtc_config,
-            media_stream_constraints={"video": True, "audio": False},
+            media_stream_constraints={"video": {"width": 640, "height": 360}, "audio": False},
             async_processing=True,
         )
+        if ctx.video_processor:
+            ctx.video_processor.cfg = current_cfg
 
-    # Keep config updated & poll alerts for sound + log
-    if ctx.video_processor:
-        ctx.video_processor.cfg = current_cfg
-        last_alarm_time = 0
-        while ctx.state.playing:
-            alerts = ctx.video_processor.latest_alerts
-            if alerts:
-                alert_banner.error(" | ".join(alerts))
-                now = time.time()
-                if enable_sound and (now - last_alarm_time > 2.5):
-                    play_alarm_sound(sound_placeholder)
-                    last_alarm_time = now
-                for a in alerts:
-                    st.session_state.alert_logs.insert(0, {
-                        "Time": datetime.now().strftime("%H:%M:%S"),
-                        "Violation / Hazard": a
-                    })
-                st.session_state.alert_logs = st.session_state.alert_logs[:20]
-            else:
-                alert_banner.success("✅ All Monitored Safety Parameters Normal")
+# --- MODE 2: BROWSER CAMERA SNAPSHOT (PHOTO) ---
+elif input_mode == "Browser Camera Snapshot (Photo)":
+    with col1:
+        img_file = st.camera_input("Capture Photo from Webcam / Mobile Camera")
+    if img_file is not None:
+        file_bytes = np.asarray(bytearray(img_file.read()), dtype=np.uint8)
+        frame = cv2.imdecode(file_bytes, 1)
+        frame = cv2.resize(frame, (800, 450))
+        annotated, alerts, _ = process_frame(frame, None, current_cfg)
+        video_placeholder.image(cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB), use_container_width=True)
+        if alerts:
+            alert_banner.error(" | ".join(alerts))
+            if enable_sound:
+                play_alarm_sound(sound_placeholder)
+            for a in alerts:
+                st.session_state.alert_logs.insert(0, {
+                    "Time": datetime.now().strftime("%H:%M:%S"),
+                    "Violation / Hazard": a
+                })
+            st.session_state.alert_logs = st.session_state.alert_logs[:20]
+        else:
+            alert_banner.success("✅ Safe — No Hazards Detected")
 
-            if st.session_state.alert_logs:
-                log_placeholder.dataframe(pd.DataFrame(st.session_state.alert_logs), use_container_width=True, hide_index=True)
-            time.sleep(0.5)
+        if st.session_state.alert_logs:
+            log_placeholder.dataframe(pd.DataFrame(st.session_state.alert_logs), use_container_width=True, hide_index=True)
 
 # --- HELPER FOR VIDEO FILE / RTSP ---
 def run_video_stream(cap):
@@ -312,7 +368,7 @@ def run_video_stream(cap):
 
     cap.release()
 
-# --- MODE 2: UPLOAD VIDEO CLIP ---
+# --- MODE 3: UPLOAD VIDEO CLIP ---
 if input_mode == "Upload Video Clip":
     uploaded_video = st.file_uploader("Upload Plant CCTV / Safety Clip", type=["mp4", "avi", "mov"])
     if uploaded_video is not None:
@@ -322,7 +378,7 @@ if input_mode == "Upload Video Clip":
             cap = cv2.VideoCapture(tfile.name)
             run_video_stream(cap)
 
-# --- MODE 3: LIVE CCTV / RTSP (LOCAL PC) ---
+# --- MODE 4: LIVE CCTV / RTSP (LOCAL PC) ---
 elif input_mode == "Live CCTV / RTSP (Local PC)":
     st.info("Use `0` for your local laptop webcam, or paste a CCTV URL like `rtsp://user:pass@192.168.1.50:554/stream1`.")
     cam_source = st.text_input("Camera Index or RTSP URL", value="0")
