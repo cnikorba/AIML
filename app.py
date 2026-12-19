@@ -336,8 +336,7 @@ if input_mode == "Live Browser Video (Webcam / Mobile)":
             annotated, _ = process_frame(img, self.cfg)
             return av.VideoFrame.from_ndarray(annotated, format="bgr24")
 
-    # PASTE YOUR METERED.CA TURN CREDENTIALS BELOW
-  rtc_config = RTCConfiguration({
+    rtc_config = RTCConfiguration({
         "iceServers": [
             {"urls": ["stun:stun.relay.metered.ca:80"]},
             {
@@ -363,7 +362,6 @@ if input_mode == "Live Browser Video (Webcam / Mobile)":
         )
         if ctx.video_processor:
             ctx.video_processor.cfg = current_cfg
-
 # --- MODE 2: BROWSER CAMERA SNAPSHOT (PHOTO) ---
 elif input_mode == "Browser Camera Snapshot (Photo)":
     with col1:
