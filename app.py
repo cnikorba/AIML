@@ -32,53 +32,121 @@ det_model, pose_model = load_models()
 
 FOOD_ITEMS = {"bottle", "cup", "banana", "apple", "sandwich", "orange", "donut", "cake", "pizza", "bowl", "fork", "spoon"}
 
-# --- BROWSER SOUND ALARM (WEB AUDIO API) ---
-def play_alarm_sound(sound_placeholder):
-    alarm_js = f"""
+# --- BROWSER SOUND CONTROLLER (LONG CONTINUOUS FIRE BUZZ + SHORT OTHER BUZZ) ---
+def update_alarm_audio(sound_placeholder, fire_active, other_alert_active):
+    # Controls persistent audio on window.parent so Fire buzz stays ON until normal
+    js_code = f"""
     <script>
     (function() {{
-        const ctx = new (window.AudioContext || window.webkitAudioContext)();
-        const osc = ctx.createOscillator();
-        const gain = ctx.createGain();
-        osc.type = 'sawtooth';
-        osc.frequency.setValueAtTime(880, ctx.currentTime);
-        osc.frequency.setValueAtTime(660, ctx.currentTime + 0.25);
-        osc.frequency.setValueAtTime(880, ctx.currentTime + 0.50);
-        gain.gain.setValueAtTime(0.25, ctx.currentTime);
-        gain.gain.exponentialRampToValueAtTime(0.01, ctx.currentTime + 0.75);
-        osc.connect(gain);
-        gain.connect(ctx.destination);
-        osc.start();
-        osc.stop(ctx.currentTime + 0.75);
+        const w = window.parent || window;
+        if (!w._safetyAudioCtx) {{
+            const AudioCtx = w.AudioContext || w.webkitAudioContext;
+            if (AudioCtx) w._safetyAudioCtx = new AudioCtx();
+        }}
+        const ctx = w._safetyAudioCtx;
+        if (!ctx) return;
+        if (ctx.state === 'suspended') ctx.resume();
+
+        const fireOn = {"true" if fire_active else "false"};
+        const otherOn = {"true" if other_alert_active else "false"};
+
+        // 1. CONTINUOUS LONG BUZZ FOR FIRE (Turns off ONLY when fireOn is false)
+        if (fireOn) {{
+            if (!w._fireOsc) {{
+                const osc = ctx.createOscillator();
+                const gain = ctx.createGain();
+                osc.type = 'sawtooth';
+                osc.frequency.setValueAtTime(750, ctx.currentTime);
+                gain.gain.setValueAtTime(0.28, ctx.currentTime);
+                osc.connect(gain);
+                gain.connect(ctx.destination);
+                osc.start();
+                w._fireOsc = osc;
+                w._fireGain = gain;
+            }}
+        }} else {{
+            if (w._fireOsc) {{
+                try {{
+                    w._fireOsc.stop();
+                    w._fireOsc.disconnect();
+                }} catch (e) {{}}
+                w._fireOsc = null;
+                w._fireGain = null;
+            }}
+            // 2. SHORT BUZZ FOR REMAINING ALARMS (Only when fire is not already buzzing)
+            if (otherOn) {{
+                const now = Date.now();
+                if (!w._lastShortBuzz || (now - w._lastShortBuzz > 1800)) {{
+                    w._lastShortBuzz = now;
+                    const osc = ctx.createOscillator();
+                    const gain = ctx.createGain();
+                    osc.type = 'square';
+                    osc.frequency.setValueAtTime(920, ctx.currentTime);
+                    gain.gain.setValueAtTime(0.15, ctx.currentTime);
+                    gain.gain.exponentialRampToValueAtTime(0.01, ctx.currentTime + 0.25);
+                    osc.connect(gain);
+                    gain.connect(ctx.destination);
+                    osc.start();
+                    osc.stop(ctx.currentTime + 0.25);
+                }}
+            }}
+        }}
     }})();
     </script>
     <!-- {time.time()} -->
     """
     with sound_placeholder:
-        components.html(alarm_js, height=0, width=0)
+        components.html(js_code, height=0, width=0)
 
-# --- HELPER: IMPROVED HELMET COLOR CHECK (ALL INDUSTRIAL COLORS) ---
+# --- HELPER: STRICT HELMET CHECK (REJECTS BLACK HAIR & WHITE WALLS) ---
 def has_safety_helmet(roi):
     if roi is None or roi.size == 0:
         return False
     hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-    # 1. Yellow / Orange / Green / Blue / Red bright helmets
-    colored_helmet = cv2.inRange(hsv, (0, 65, 110), (180, 255, 255))
-    # 2. White / Light-Grey industrial hard hats (low saturation, high brightness)
-    white_helmet = cv2.inRange(hsv, (0, 0, 185), (180, 45, 255))
-    combined = cv2.bitwise_or(colored_helmet, white_helmet)
-    ratio = np.sum(combined > 0) / (roi.shape[0] * roi.shape[1])
-    return ratio > 0.22
+    total_px = roi.shape[0] * roi.shape[1]
+
+    # 1. Reject black/dark hair immediately (low Value/brightness)
+    dark_hair_mask = cv2.inRange(hsv, (0, 0, 0), (180, 255, 75))
+    dark_ratio = np.sum(dark_hair_mask > 0) / total_px
+    if dark_ratio > 0.25:
+        return False
+
+    # 2. Detect vivid industrial helmet colors (Yellow, Orange, Blue, Red, Green)
+    # High saturation (>90) prevents white/beige walls or skin from counting as a helmet
+    helmet_color_mask = cv2.inRange(hsv, (0, 90, 100), (180, 255, 255))
+    color_ratio = np.sum(helmet_color_mask > 0) / total_px
+    return color_ratio > 0.28
 
 # --- HELPER: HIGH-VIS VEST CHECK ---
 def has_safety_vest(roi):
     if roi is None or roi.size == 0:
         return False
     hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-    # Fluorescent yellow-green (20-45) or high-vis orange (5-20)
     vest_mask = cv2.inRange(hsv, (5, 110, 130), (45, 255, 255))
-    ratio = np.sum(vest_mask > 0) / (roi.shape[0] * roi.shape[1])
-    return ratio > 0.15
+    return (np.sum(vest_mask > 0) / (roi.shape[0] * roi.shape[1])) > 0.15
+
+# --- HELPER: ACCURATE FIRE DETECTION (YCrCb + HSV + RGB FLAME CORE) ---
+def detect_fire(frame):
+    b, g, r = cv2.split(frame)
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    ycrcb = cv2.cvtColor(frame, cv2.COLOR_BGR2YCrCb)
+    y_ch, cr_ch, cb_ch = cv2.split(ycrcb)
+
+    # Strict flame rules: very bright red/orange/yellow core, eliminates skin & wood
+    rgb_rule = (r > 225) & (g > 110) & (r > g) & (g > b) & ((r.astype(int) - b.astype(int)) > 85)
+    ycrcb_rule = (y_ch > 180) & (cr_ch > 155) & (cb_ch < 115)
+    hsv_rule = (hsv[:, :, 0] <= 32) & (hsv[:, :, 1] >= 110) & (hsv[:, :, 2] >= 230)
+
+    fire_mask = (rgb_rule & ycrcb_rule & hsv_rule).astype(np.uint8) * 255
+    fire_mask = cv2.morphologyEx(fire_mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    fire_mask = cv2.dilate(fire_mask, None, iterations=2)
+
+    contours, _ = cv2.findContours(fire_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    fire_boxes = []
+    for cnt in contours:
+        if cv2.contourArea(cnt) > 250:
+            fire_boxes.append(cv2.boundingRect(cnt))
+    return fire_boxes
 
 # --- SIDEBAR CONTROLS ---
 st.sidebar.header("1. Input Source")
@@ -103,6 +171,7 @@ max_workers = st.sidebar.slider("Max Allowed Workers in Frame", 1, 10, 3)
 
 st.sidebar.header("3. Alarm Settings")
 enable_sound = st.sidebar.checkbox("🔊 Enable Sound Alarm", value=True)
+st.sidebar.caption("Fire = Long continuous buzz until normal | Other alerts = Short buzz")
 
 st.sidebar.header("4. Optional Custom Model")
 custom_model_file = st.sidebar.file_uploader("Upload Custom PPE/Smoking/Fire (.pt)", type=["pt"])
@@ -116,6 +185,7 @@ if custom_model_file is not None:
 # --- FRAME PROCESSING ENGINE ---
 def process_frame(frame, cfg):
     alerts = []
+    fire_detected = False
     h, w, _ = frame.shape
     person_count = 0
 
@@ -130,7 +200,6 @@ def process_frame(frame, cfg):
             person_count += 1
             cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 220, 0), 2)
 
-            # High-Vis Vest Check (Torso area)
             if cfg["mod_vest"] and cfg["custom_model"] is None:
                 ty1 = y1 + int((y2 - y1) * 0.28)
                 ty2 = y1 + int((y2 - y1) * 0.68)
@@ -140,25 +209,22 @@ def process_frame(frame, cfg):
                                 cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 140, 255), 2)
                     alerts.append("PPE Alert: No High-Vis Vest")
 
-        # BBS: Mobile Phone Usage
         elif cfg["mod_bbs"] and label == "cell phone":
             cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 165, 255), 2)
             cv2.putText(frame, "BBS: USING MOBILE", (x1, max(45, y1 - 8)),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 165, 255), 2)
             alerts.append("BBS: Using Mobile Phone")
 
-        # BBS: Eating / Drinking
         elif cfg["mod_bbs"] and label in FOOD_ITEMS:
             cv2.rectangle(frame, (x1, y1), (x2, y2), (255, 140, 0), 2)
             cv2.putText(frame, f"BBS: EATING ({label})", (x1, max(45, y1 - 8)),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 140, 0), 2)
             alerts.append(f"BBS: Eating/Drinking ({label})")
 
-    # Overcrowding Check
     if cfg["mod_crowd"] and person_count > cfg["max_workers"]:
-        alerts.append(f"BBS: Overcrowding ({person_count} workers detected)")
+        alerts.append(f"BBS: Overcrowding ({person_count} workers)")
 
-    # 2. Pose Estimation (Accurate Helmet ROI, Sleeping, Sleepy, Smoking, Ergonomics, Overhead Reach)
+    # 2. Pose Estimation (Strict Helmet Crown ROI, Sleeping, Sleepy, Smoking, Ergonomics)
     if cfg["mod_helmet"] or cfg["mod_ergo"] or cfg["mod_bbs"]:
         pose_results = pose_model(frame, conf=0.35, verbose=False)[0]
         if pose_results.keypoints is not None:
@@ -167,21 +233,21 @@ def process_frame(frame, cfg):
                 if len(kp) < 13:
                     continue
 
-                # --- A. IMPROVED HELMET DETECTION (Uses exact head/ear/eye keypoints) ---
+                # A. Strict Helmet Check on Top of Head
                 if cfg["mod_helmet"] and cfg["custom_model"] is None:
-                    head_pts = kp[0:5]  # Nose, L-Eye, R-Eye, L-Ear, R-Ear
+                    head_pts = kp[0:5]
                     valid_head = head_pts[head_pts[:, 2] > 0.3]
                     if len(valid_head) >= 2:
                         hx_min = int(np.min(valid_head[:, 0]))
                         hx_max = int(np.max(valid_head[:, 0]))
                         hy_min = int(np.min(valid_head[:, 1]))
-                        head_w = max(40, hx_max - hx_min)
+                        head_w = max(35, hx_max - hx_min)
 
-                        # Region directly on top of the forehead/crown
-                        ry1 = max(0, hy_min - int(head_w * 0.95))
-                        ry2 = max(0, hy_min - int(head_w * 0.1))
-                        rx1 = max(0, hx_min - int(head_w * 0.2))
-                        rx2 = min(w, hx_max + int(head_w * 0.2))
+                        # Tighter box directly on top of the head/hair (avoids wall above)
+                        ry1 = max(0, hy_min - int(head_w * 0.65))
+                        ry2 = max(0, hy_min - int(head_w * 0.08))
+                        rx1 = max(0, hx_min)
+                        rx2 = min(w, hx_max)
 
                         if ry2 > ry1 and rx2 > rx1:
                             helmet_roi = frame[ry1:ry2, rx1:rx2]
@@ -195,7 +261,7 @@ def process_frame(frame, cfg):
                                             cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 255), 2)
                                 alerts.append("PPE Alert: No Safety Helmet")
 
-                # --- B. SLEEPING, SLEEPY & ERGONOMICS ---
+                # B. Sleeping, Sleepy & Ergonomics
                 has_shoulders = kp[5][2] > 0.3 and kp[6][2] > 0.3
                 has_hips = kp[11][2] > 0.3 and kp[12][2] > 0.3
 
@@ -203,31 +269,27 @@ def process_frame(frame, cfg):
                     sh_x, sh_y = (kp[5][0] + kp[6][0]) / 2, (kp[5][1] + kp[6][1]) / 2
                     sh_width = math.hypot(kp[5][0] - kp[6][0], kp[5][1] - kp[6][1]) + 1e-6
 
-                    # Seated Sleeping / Head-on-Desk / Sleepy Check (Works even when hips aren't visible)
                     if cfg["mod_bbs"] and kp[0][2] > 0.3:
                         nose_x, nose_y = kp[0][0], kp[0][1]
-                        head_drop = sh_y - nose_y  # Smaller or negative means head dropped down
-
+                        head_drop = sh_y - nose_y
                         if head_drop < (sh_width * 0.08):
-                            alerts.append("BBS EMERGENCY: Worker Sleeping / Head Down!")
+                            alerts.append("BBS EMERGENCY: Worker Sleeping!")
                             cv2.putText(frame, "SLEEPING!", (int(nose_x) - 35, max(45, int(nose_y) - 15)),
                                         cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
                         elif head_drop < (sh_width * 0.25):
-                            alerts.append("BBS: Sleepy / Drowsy Posture")
+                            alerts.append("BBS: Sleepy / Drowsy")
                             cv2.putText(frame, "SLEEPY / DROWSY", (int(nose_x) - 40, max(45, int(nose_y) - 15)),
                                         cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 165, 255), 2)
 
-                    # Unsafe Overhead Reaching (Wrist raised well above shoulder & head)
                     if cfg["mod_ergo"] and kp[0][2] > 0.3:
                         nose_y = kp[0][1]
                         for wrist_idx in (9, 10):
                             if kp[wrist_idx][2] > 0.35 and kp[wrist_idx][1] < (nose_y - sh_width * 0.35):
-                                alerts.append("Ergonomics: Unsafe Overhead Reaching")
+                                alerts.append("Ergonomics: Unsafe Overhead Reach")
                                 cv2.putText(frame, "OVERHEAD REACH RISK", (int(kp[wrist_idx][0]) - 40, max(45, int(kp[wrist_idx][1]))),
                                             cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 165, 255), 2)
                                 break
 
-                    # Full-body Spine Bend & Lying Down / Man-Down
                     if has_hips:
                         hip_x, hip_y = (kp[11][0] + kp[12][0]) / 2, (kp[11][1] + kp[12][1]) / 2
                         angle = math.degrees(math.atan2(abs(sh_x - hip_x), abs(sh_y - hip_y) + 1e-6))
@@ -246,59 +308,58 @@ def process_frame(frame, cfg):
 
                         cv2.line(frame, (int(sh_x), int(sh_y)), (int(hip_x), int(hip_y)), line_color, 3)
 
-                # --- C. SMOKING / CIGARETTE (Hand-to-Mouth) ---
+                # C. Smoking / Cigarette (Hand-to-Mouth)
                 if cfg["mod_bbs"] and kp[0][2] > 0.3:
                     nose_x, nose_y = kp[0][0], kp[0][1]
                     for wrist_idx in (9, 10):
                         if kp[wrist_idx][2] > 0.3:
                             wx, wy = kp[wrist_idx][0], kp[wrist_idx][1]
                             if math.hypot(wx - nose_x, wy - nose_y) < 45:
-                                alerts.append("BBS: Possible Smoking / Hand-to-Mouth")
+                                alerts.append("BBS: Possible Smoking / Cigarette")
                                 cv2.putText(frame, "CHECK: SMOKING / CIGARETTE", (int(nose_x) - 45, min(h - 10, int(nose_y) + 25)),
                                             cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 100, 255), 2)
                                 break
 
-    # 3. Sensitive Fire & Flame Detection
+    # 3. Accurate Fire Detection
     if cfg["mod_fire"]:
-        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-        fire_mask = cv2.inRange(hsv, (0, 100, 220), (35, 255, 255))
-        fire_mask = cv2.dilate(fire_mask, None, iterations=2)
-        contours, _ = cv2.findContours(fire_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        fire_boxes = detect_fire(frame)
+        for (fx, fy, fw, fh) in fire_boxes:
+            cv2.rectangle(frame, (fx, fy), (fx + fw, fy + fh), (0, 0, 255), 3)
+            cv2.putText(frame, "FIRE DETECTED!", (fx, max(45, fy - 8)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 0, 255), 2)
+            fire_detected = True
+        if fire_detected:
+            alerts.insert(0, "CRITICAL: FIRE DETECTED!")
 
-        fire_found = False
-        for cnt in contours:
-            if cv2.contourArea(cnt) > 400:
-                fx, fy, fw, fh = cv2.boundingRect(cnt)
-                cv2.rectangle(frame, (fx, fy), (fx + fw, fy + fh), (0, 0, 255), 2)
-                cv2.putText(frame, "FIRE!", (fx, max(45, fy - 8)),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 0, 255), 2)
-                fire_found = True
-
-        if fire_found:
-            alerts.append("CRITICAL: Open Flame / Fire Detected!")
-
-    # 4. Custom Uploaded Model (if provided)
+    # 4. Custom Uploaded Model
     if cfg["custom_model"] is not None:
         c_res = cfg["custom_model"](frame, conf=0.4, verbose=False)[0]
         frame = c_res.plot()
         for box in c_res.boxes:
             cname = cfg["custom_model"].names[int(box.cls[0])]
-            if any(k in cname.lower() for k in ["no", "fire", "smoke", "cigarette", "sleep", "phone", "eat"]):
+            if "fire" in cname.lower() or "flame" in cname.lower():
+                fire_detected = True
+                alerts.insert(0, f"CRITICAL: {cname}")
+            elif any(k in cname.lower() for k in ["no", "smoke", "cigarette", "sleep", "phone", "eat"]):
                 alerts.append(f"Custom AI Alert: {cname}")
 
-    alerts = list(set(alerts))
+    alerts = list(dict.fromkeys(alerts))
 
-    # Draw Top Status Bar Directly on Frame
-    if alerts:
-        cv2.rectangle(frame, (0, 0), (w, 34), (0, 0, 200), -1)
-        banner_text = "ALERT: " + " | ".join(alerts)[:85]
-        cv2.putText(frame, banner_text, (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
+    # Top Status Bar
+    if fire_detected:
+        cv2.rectangle(frame, (0, 0), (w, 36), (0, 0, 230), -1)
+        cv2.putText(frame, "FIRE ALARM ACTIVE! " + " | ".join(alerts)[:70], (10, 25),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.58, (255, 255, 255), 2)
+    elif alerts:
+        cv2.rectangle(frame, (0, 0), (w, 36), (0, 120, 220), -1)
+        cv2.putText(frame, "ALERT: " + " | ".join(alerts)[:80], (10, 25),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
     else:
-        cv2.rectangle(frame, (0, 0), (w, 34), (0, 150, 0), -1)
-        cv2.putText(frame, "STATUS: ALL SAFETY PARAMETERS NORMAL", (10, 24),
+        cv2.rectangle(frame, (0, 0), (w, 36), (0, 150, 0), -1)
+        cv2.putText(frame, "STATUS: ALL SAFETY PARAMETERS NORMAL", (10, 25),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
 
-    return frame, alerts
+    return frame, alerts, fire_detected
 
 current_cfg = {
     "mod_helmet": mod_helmet,
@@ -329,11 +390,15 @@ if input_mode == "Live Browser Video (Webcam / Mobile)":
     class SafetyVideoProcessor(VideoProcessorBase):
         def __init__(self):
             self.cfg = current_cfg
+            self.latest_alerts = []
+            self.fire_active = False
 
         def recv(self, frame):
             img = frame.to_ndarray(format="bgr24")
             img = cv2.resize(img, (640, 360))
-            annotated, _ = process_frame(img, self.cfg)
+            annotated, alerts, fire_detected = process_frame(img, self.cfg)
+            self.latest_alerts = alerts
+            self.fire_active = fire_detected
             return av.VideoFrame.from_ndarray(annotated, format="bgr24")
 
     rtc_config = RTCConfiguration({
@@ -346,8 +411,8 @@ if input_mode == "Live Browser Video (Webcam / Mobile)":
                     "turn:global.relay.metered.ca:443",
                     "turns:global.relay.metered.ca:443?transport=tcp",
                 ],
-                "username": "767c6fe409266e9c694f245c",
-                "credential": "4iYknJRvs5gXAdtR",
+                "username": "PASTE_YOUR_USERNAME_HERE",
+                "credential": "PASTE_YOUR_PASSWORD_HERE",
             },
         ]
     })
@@ -362,6 +427,43 @@ if input_mode == "Live Browser Video (Webcam / Mobile)":
         )
         if ctx.video_processor:
             ctx.video_processor.cfg = current_cfg
+
+    # Non-blocking 1-second poller for Sound & Alert Log
+    @st.fragment(run_every=1)
+    def live_alert_monitor():
+        if ctx.state.playing and ctx.video_processor:
+            alerts = ctx.video_processor.latest_alerts
+            fire_on = ctx.video_processor.fire_active
+            other_on = len(alerts) > 0 and not fire_on
+
+            if fire_on:
+                alert_banner.error("🔥 FIRE ALARM ACTIVE! " + " | ".join(alerts))
+            elif alerts:
+                alert_banner.warning("⚠️ " + " | ".join(alerts))
+            else:
+                alert_banner.success("✅ All Monitored Safety Parameters Normal")
+
+            if enable_sound:
+                update_alarm_audio(sound_placeholder, fire_on, other_on)
+            else:
+                update_alarm_audio(sound_placeholder, False, False)
+
+            if alerts:
+                for a in alerts:
+                    st.session_state.alert_logs.insert(0, {
+                        "Time": datetime.now().strftime("%H:%M:%S"),
+                        "Violation / Hazard": a
+                    })
+                st.session_state.alert_logs = st.session_state.alert_logs[:20]
+
+            if st.session_state.alert_logs:
+                log_placeholder.dataframe(pd.DataFrame(st.session_state.alert_logs), use_container_width=True, hide_index=True)
+        else:
+            # Ensure fire buzz turns off if camera is stopped
+            update_alarm_audio(sound_placeholder, False, False)
+
+    live_alert_monitor()
+
 # --- MODE 2: BROWSER CAMERA SNAPSHOT (PHOTO) ---
 elif input_mode == "Browser Camera Snapshot (Photo)":
     with col1:
@@ -370,27 +472,30 @@ elif input_mode == "Browser Camera Snapshot (Photo)":
         file_bytes = np.asarray(bytearray(img_file.read()), dtype=np.uint8)
         frame = cv2.imdecode(file_bytes, 1)
         frame = cv2.resize(frame, (800, 450))
-        annotated, alerts = process_frame(frame, current_cfg)
+        annotated, alerts, fire_detected = process_frame(frame, current_cfg)
         video_placeholder.image(cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB), use_container_width=True)
+        if fire_detected:
+            alert_banner.error("🔥 " + " | ".join(alerts))
+        elif alerts:
+            alert_banner.warning("⚠️ " + " | ".join(alerts))
+        else:
+            alert_banner.success("✅ Safe — No Hazards Detected")
+
+        if enable_sound:
+            update_alarm_audio(sound_placeholder, fire_detected, len(alerts) > 0 and not fire_detected)
+
         if alerts:
-            alert_banner.error(" | ".join(alerts))
-            if enable_sound:
-                play_alarm_sound(sound_placeholder)
             for a in alerts:
                 st.session_state.alert_logs.insert(0, {
                     "Time": datetime.now().strftime("%H:%M:%S"),
                     "Violation / Hazard": a
                 })
             st.session_state.alert_logs = st.session_state.alert_logs[:20]
-        else:
-            alert_banner.success("✅ Safe — No Hazards Detected")
-
         if st.session_state.alert_logs:
             log_placeholder.dataframe(pd.DataFrame(st.session_state.alert_logs), use_container_width=True, hide_index=True)
 
 # --- HELPER FOR VIDEO FILE / RTSP ---
 def run_video_stream(cap):
-    last_alarm_time = 0
     stop_btn = st.button("⏹️ Stop Detection")
 
     while cap.isOpened() and not stop_btn:
@@ -399,28 +504,34 @@ def run_video_stream(cap):
             break
 
         frame = cv2.resize(frame, (800, 450))
-        annotated, alerts = process_frame(frame, current_cfg)
-
+        annotated, alerts, fire_detected = process_frame(frame, current_cfg)
         video_placeholder.image(cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB), use_container_width=True)
 
+        if fire_detected:
+            alert_banner.error("🔥 FIRE ALARM ACTIVE! " + " | ".join(alerts))
+        elif alerts:
+            alert_banner.warning("⚠️ " + " | ".join(alerts))
+        else:
+            alert_banner.success("✅ All Monitored Safety Parameters Normal")
+
+        if enable_sound:
+            update_alarm_audio(sound_placeholder, fire_detected, len(alerts) > 0 and not fire_detected)
+        else:
+            update_alarm_audio(sound_placeholder, False, False)
+
         if alerts:
-            alert_banner.error(" | ".join(alerts))
-            now = time.time()
-            if enable_sound and (now - last_alarm_time > 2.0):
-                play_alarm_sound(sound_placeholder)
-                last_alarm_time = now
             for a in alerts:
                 st.session_state.alert_logs.insert(0, {
                     "Time": datetime.now().strftime("%H:%M:%S"),
                     "Violation / Hazard": a
                 })
             st.session_state.alert_logs = st.session_state.alert_logs[:20]
-        else:
-            alert_banner.success("✅ All Monitored Safety Parameters Normal")
 
         if st.session_state.alert_logs:
             log_placeholder.dataframe(pd.DataFrame(st.session_state.alert_logs), use_container_width=True, hide_index=True)
 
+    # Turn off fire buzz when video ends or stops
+    update_alarm_audio(sound_placeholder, False, False)
     cap.release()
 
 # --- MODE 3: UPLOAD VIDEO CLIP ---
