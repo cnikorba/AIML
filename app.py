@@ -289,9 +289,17 @@ if input_mode == "Live Browser Video (Webcam / Mobile)":
 
     rtc_config = RTCConfiguration({
         "iceServers": [
-            {"urls": ["stun:stun.l.google.com:19302"]},
-            {"urls": ["stun:stun1.l.google.com:19302"]},
-            {"urls": ["stun:stun2.l.google.com:19302"]},
+            {"urls": ["stun:stun.relay.metered.ca:80"]},
+            {
+                "urls": [
+                    "turn:global.relay.metered.ca:80",
+                    "turn:global.relay.metered.ca:80?transport=tcp",
+                    "turn:global.relay.metered.ca:443",
+                    "turns:global.relay.metered.ca:443?transport=tcp",
+                ],
+                "username": "PASTE_YOUR_USERNAME_HERE",
+                "credential": "PASTE_YOUR_PASSWORD_HERE",
+            },
         ]
     })
 
