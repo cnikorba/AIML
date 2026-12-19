@@ -5,6 +5,7 @@ import pandas as pd
 import tempfile
 import math
 import time
+import threading
 from datetime import datetime
 from ultralytics import YOLO
 import streamlit.components.v1 as components
@@ -32,13 +33,48 @@ det_model, pose_model = load_models()
 
 FOOD_ITEMS = {"bottle", "cup", "banana", "apple", "sandwich", "orange", "donut", "cake", "pizza", "bowl", "fork", "spoon"}
 
-# --- BROWSER SOUND CONTROLLER (LONG CONTINUOUS FIRE BUZZ + SHORT OTHER BUZZ) ---
-def update_alarm_audio(sound_placeholder, fire_active, other_alert_active):
-    # Controls persistent audio on window.parent so Fire buzz stays ON until normal
+# --- BROWSER SOUND + BLINKING RED SCREEN CONTROLLER ---
+def update_alarm_effects(sound_placeholder, fire_active, other_alert_active, enable_sound):
     js_code = f"""
     <script>
     (function() {{
         const w = window.parent || window;
+        const doc = w.document;
+        const fireOn = {"true" if fire_active else "false"};
+        const otherOn = {"true" if other_alert_active else "false"};
+        const soundEnabled = {"true" if enable_sound else "false"};
+
+        // --- 1. BLINKING RED SCREEN OVERLAY (FOR FIRE) ---
+        let overlay = doc.getElementById('fire-blink-overlay');
+        if (fireOn) {{
+            if (!overlay) {{
+                overlay = doc.createElement('div');
+                overlay.id = 'fire-blink-overlay';
+                overlay.style.cssText = 'position:fixed;top:0;left:0;width:100vw;height:100vh;pointer-events:none;z-index:999999;box-sizing:border-box;border:14px solid red;background:rgba(255,0,0,0.22);';
+                doc.body.appendChild(overlay);
+                w._blinkInterval = w.setInterval(() => {{
+                    if (overlay) {{
+                        overlay.style.opacity = (overlay.style.opacity === '0') ? '1' : '0';
+                    }}
+                }}, 250);
+            }}
+        }} else {{
+            if (w._blinkInterval) {{
+                w.clearInterval(w._blinkInterval);
+                w._blinkInterval = null;
+            }}
+            if (overlay) overlay.remove();
+        }}
+
+        // --- 2. AUDIO ALARMS ---
+        if (!soundEnabled) {{
+            if (w._fireOsc) {{
+                try {{ w._fireOsc.stop(); w._fireOsc.disconnect(); }} catch (e) {{}}
+                w._fireOsc = null;
+            }}
+            return;
+        }}
+
         if (!w._safetyAudioCtx) {{
             const AudioCtx = w.AudioContext || w.webkitAudioContext;
             if (AudioCtx) w._safetyAudioCtx = new AudioCtx();
@@ -47,10 +83,7 @@ def update_alarm_audio(sound_placeholder, fire_active, other_alert_active):
         if (!ctx) return;
         if (ctx.state === 'suspended') ctx.resume();
 
-        const fireOn = {"true" if fire_active else "false"};
-        const otherOn = {"true" if other_alert_active else "false"};
-
-        // 1. CONTINUOUS LONG BUZZ FOR FIRE (Turns off ONLY when fireOn is false)
+        // Long Continuous Buzz for Fire (Turns off ONLY when normal)
         if (fireOn) {{
             if (!w._fireOsc) {{
                 const osc = ctx.createOscillator();
@@ -62,18 +95,13 @@ def update_alarm_audio(sound_placeholder, fire_active, other_alert_active):
                 gain.connect(ctx.destination);
                 osc.start();
                 w._fireOsc = osc;
-                w._fireGain = gain;
             }}
         }} else {{
             if (w._fireOsc) {{
-                try {{
-                    w._fireOsc.stop();
-                    w._fireOsc.disconnect();
-                }} catch (e) {{}}
+                try {{ w._fireOsc.stop(); w._fireOsc.disconnect(); }} catch (e) {{}}
                 w._fireOsc = null;
-                w._fireGain = null;
             }}
-            // 2. SHORT BUZZ FOR REMAINING ALARMS (Only when fire is not already buzzing)
+            // Short Buzz for Remaining Alarms
             if (otherOn) {{
                 const now = Date.now();
                 if (!w._lastShortBuzz || (now - w._lastShortBuzz > 1800)) {{
@@ -105,17 +133,12 @@ def has_safety_helmet(roi):
     hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
     total_px = roi.shape[0] * roi.shape[1]
 
-    # 1. Reject black/dark hair immediately (low Value/brightness)
     dark_hair_mask = cv2.inRange(hsv, (0, 0, 0), (180, 255, 75))
-    dark_ratio = np.sum(dark_hair_mask > 0) / total_px
-    if dark_ratio > 0.25:
+    if (np.sum(dark_hair_mask > 0) / total_px) > 0.25:
         return False
 
-    # 2. Detect vivid industrial helmet colors (Yellow, Orange, Blue, Red, Green)
-    # High saturation (>90) prevents white/beige walls or skin from counting as a helmet
     helmet_color_mask = cv2.inRange(hsv, (0, 90, 100), (180, 255, 255))
-    color_ratio = np.sum(helmet_color_mask > 0) / total_px
-    return color_ratio > 0.28
+    return (np.sum(helmet_color_mask > 0) / total_px) > 0.28
 
 # --- HELPER: HIGH-VIS VEST CHECK ---
 def has_safety_vest(roi):
@@ -124,29 +147,6 @@ def has_safety_vest(roi):
     hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
     vest_mask = cv2.inRange(hsv, (5, 110, 130), (45, 255, 255))
     return (np.sum(vest_mask > 0) / (roi.shape[0] * roi.shape[1])) > 0.15
-
-# --- HELPER: ACCURATE FIRE DETECTION (YCrCb + HSV + RGB FLAME CORE) ---
-def detect_fire(frame):
-    b, g, r = cv2.split(frame)
-    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-    ycrcb = cv2.cvtColor(frame, cv2.COLOR_BGR2YCrCb)
-    y_ch, cr_ch, cb_ch = cv2.split(ycrcb)
-
-    # Strict flame rules: very bright red/orange/yellow core, eliminates skin & wood
-    rgb_rule = (r > 225) & (g > 110) & (r > g) & (g > b) & ((r.astype(int) - b.astype(int)) > 85)
-    ycrcb_rule = (y_ch > 180) & (cr_ch > 155) & (cb_ch < 115)
-    hsv_rule = (hsv[:, :, 0] <= 32) & (hsv[:, :, 1] >= 110) & (hsv[:, :, 2] >= 230)
-
-    fire_mask = (rgb_rule & ycrcb_rule & hsv_rule).astype(np.uint8) * 255
-    fire_mask = cv2.morphologyEx(fire_mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
-    fire_mask = cv2.dilate(fire_mask, None, iterations=2)
-
-    contours, _ = cv2.findContours(fire_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    fire_boxes = []
-    for cnt in contours:
-        if cv2.contourArea(cnt) > 250:
-            fire_boxes.append(cv2.boundingRect(cnt))
-    return fire_boxes
 
 # --- SIDEBAR CONTROLS ---
 st.sidebar.header("1. Input Source")
@@ -164,6 +164,7 @@ st.sidebar.header("2. Active Safety Modules")
 mod_helmet = st.sidebar.checkbox("1. Safety Helmet Detection", value=True)
 mod_vest = st.sidebar.checkbox("2. High-Vis Safety Vest Check", value=False)
 mod_fire = st.sidebar.checkbox("3. Fire & Open Flame Detection", value=True)
+fire_sens = st.sidebar.slider("Fire Sensitivity (Lower = More Sensitive)", 1, 20, 3)
 mod_ergo = st.sidebar.checkbox("4. Ergonomics (Spine Bend / Overhead Reach)", value=True)
 mod_bbs = st.sidebar.checkbox("5. Behavior Safety (Sleeping, Sleepy, Mobile, Smoking, Eating)", value=True)
 mod_crowd = st.sidebar.checkbox("6. Overcrowding Alert", value=True)
@@ -171,7 +172,7 @@ max_workers = st.sidebar.slider("Max Allowed Workers in Frame", 1, 10, 3)
 
 st.sidebar.header("3. Alarm Settings")
 enable_sound = st.sidebar.checkbox("🔊 Enable Sound Alarm", value=True)
-st.sidebar.caption("Fire = Long continuous buzz until normal | Other alerts = Short buzz")
+st.sidebar.caption("Fire = Blinking Red Screen + Long Buzz | Other = Short Buzz")
 
 st.sidebar.header("4. Optional Custom Model")
 custom_model_file = st.sidebar.file_uploader("Upload Custom PPE/Smoking/Fire (.pt)", type=["pt"])
@@ -233,7 +234,7 @@ def process_frame(frame, cfg):
                 if len(kp) < 13:
                     continue
 
-                # A. Strict Helmet Check on Top of Head
+                # A. Strict Helmet Check
                 if cfg["mod_helmet"] and cfg["custom_model"] is None:
                     head_pts = kp[0:5]
                     valid_head = head_pts[head_pts[:, 2] > 0.3]
@@ -243,7 +244,6 @@ def process_frame(frame, cfg):
                         hy_min = int(np.min(valid_head[:, 1]))
                         head_w = max(35, hx_max - hx_min)
 
-                        # Tighter box directly on top of the head/hair (avoids wall above)
                         ry1 = max(0, hy_min - int(head_w * 0.65))
                         ry2 = max(0, hy_min - int(head_w * 0.08))
                         rx1 = max(0, hx_min)
@@ -320,15 +320,20 @@ def process_frame(frame, cfg):
                                             cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 100, 255), 2)
                                 break
 
-  # 3. Module 2: Fire & Smoke/Steam Heuristic
+    # 3. Fire Detection (Tunable HSV Heuristic — works for lighters & fire clips)
     if cfg["mod_fire"]:
         hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-        fire_mask = cv2.inRange(hsv, (0, 160, 210), (25, 255, 255))
+        fire_mask = cv2.inRange(hsv, (0, 120, 200), (35, 255, 255))
         fire_ratio = np.sum(fire_mask > 0) / (h * w)
-        if fire_ratio > 0.015:
+        if fire_ratio > (cfg["fire_sens"] / 1000.0):
             fire_detected = True
             alerts.insert(0, "CRITICAL: Open Flame / Fire Detected!")
-            cv2.putText(frame, "FIRE DETECTED!", (20, 65),
+            contours, _ = cv2.findContours(fire_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            for cnt in contours:
+                if cv2.contourArea(cnt) > 150:
+                    fx, fy, fw, fh = cv2.boundingRect(cnt)
+                    cv2.rectangle(frame, (fx, fy), (fx + fw, fy + fh), (0, 0, 255), 3)
+            cv2.putText(frame, "FIRE DETECTED!", (20, 75),
                         cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 255), 3)
 
     # 4. Custom Uploaded Model
@@ -344,6 +349,10 @@ def process_frame(frame, cfg):
                 alerts.append(f"Custom AI Alert: {cname}")
 
     alerts = list(dict.fromkeys(alerts))
+
+    # Blinking Red Frame Border directly on Video during Fire
+    if fire_detected and (int(time.time() * 4) % 2 == 0):
+        cv2.rectangle(frame, (0, 0), (w - 1, h - 1), (0, 0, 255), 16)
 
     # Top Status Bar
     if fire_detected:
@@ -365,6 +374,7 @@ current_cfg = {
     "mod_helmet": mod_helmet,
     "mod_vest": mod_vest,
     "mod_fire": mod_fire,
+    "fire_sens": fire_sens,
     "mod_ergo": mod_ergo,
     "mod_bbs": mod_bbs,
     "mod_crowd": mod_crowd,
@@ -372,23 +382,17 @@ current_cfg = {
     "custom_model": custom_model,
 }
 
-# --- MAIN UI LAYOUT ---
-col1, col2 = st.columns([2.2, 1])
-with col1:
-    video_placeholder = st.empty()
-with col2:
-    st.subheader("🚨 Live Safety Alerts")
-    alert_banner = st.empty()
-    log_placeholder = st.empty()
-    sound_placeholder = st.empty()
-
 if "alert_logs" not in st.session_state:
     st.session_state.alert_logs = []
+
+# --- MAIN UI LAYOUT ---
+col1, col2 = st.columns([2.2, 1])
 
 # --- MODE 1: LIVE BROWSER VIDEO (WEBRTC) ---
 if input_mode == "Live Browser Video (Webcam / Mobile)":
     class SafetyVideoProcessor(VideoProcessorBase):
         def __init__(self):
+            self.lock = threading.Lock()
             self.cfg = current_cfg
             self.latest_alerts = []
             self.fire_active = False
@@ -397,8 +401,9 @@ if input_mode == "Live Browser Video (Webcam / Mobile)":
             img = frame.to_ndarray(format="bgr24")
             img = cv2.resize(img, (640, 360))
             annotated, alerts, fire_detected = process_frame(img, self.cfg)
-            self.latest_alerts = alerts
-            self.fire_active = fire_detected
+            with self.lock:
+                self.latest_alerts = alerts
+                self.fire_active = fire_detected
             return av.VideoFrame.from_ndarray(annotated, format="bgr24")
 
     rtc_config = RTCConfiguration({
@@ -428,52 +433,61 @@ if input_mode == "Live Browser Video (Webcam / Mobile)":
         if ctx.video_processor:
             ctx.video_processor.cfg = current_cfg
 
-    # Non-blocking 1-second poller for Sound & Alert Log
-    @st.fragment(run_every=1)
-    def live_alert_monitor():
-        if ctx.state.playing and ctx.video_processor:
-            alerts = ctx.video_processor.latest_alerts
-            fire_on = ctx.video_processor.fire_active
-            other_on = len(alerts) > 0 and not fire_on
+    # Live Alert Panel rendered DIRECTLY inside col2 so it updates every second beside the video
+    with col2:
+        st.subheader("🚨 Live Safety Alerts")
 
-            if fire_on:
-                alert_banner.error("🔥 FIRE ALARM ACTIVE! " + " | ".join(alerts))
-            elif alerts:
-                alert_banner.warning("⚠️ " + " | ".join(alerts))
+        @st.fragment(run_every=1)
+        def live_alert_panel():
+            sound_box = st.empty()
+            if ctx.state.playing and ctx.video_processor:
+                with ctx.video_processor.lock:
+                    alerts = list(ctx.video_processor.latest_alerts)
+                    fire_on = ctx.video_processor.fire_active
+
+                other_on = len(alerts) > 0 and not fire_on
+
+                if fire_on:
+                    st.error("🔥 FIRE ALARM ACTIVE!\n\n" + "\n".join(f"• {a}" for a in alerts))
+                elif alerts:
+                    st.warning("⚠️ ACTIVE ALERTS:\n\n" + "\n".join(f"• {a}" for a in alerts))
+                else:
+                    st.success("✅ All Monitored Safety Parameters Normal")
+
+                update_alarm_effects(sound_box, fire_on, other_on, enable_sound)
+
+                if alerts:
+                    now_str = datetime.now().strftime("%H:%M:%S")
+                    for a in alerts:
+                        st.session_state.alert_logs.insert(0, {"Time": now_str, "Violation / Hazard": a})
+                    st.session_state.alert_logs = st.session_state.alert_logs[:20]
+
+                if st.session_state.alert_logs:
+                    st.dataframe(pd.DataFrame(st.session_state.alert_logs), use_container_width=True, hide_index=True)
             else:
-                alert_banner.success("✅ All Monitored Safety Parameters Normal")
+                st.info("Click **START** on the video feed to begin live monitoring.")
+                update_alarm_effects(sound_box, False, False, False)
 
-            if enable_sound:
-                update_alarm_audio(sound_placeholder, fire_on, other_on)
-            else:
-                update_alarm_audio(sound_placeholder, False, False)
-
-            if alerts:
-                for a in alerts:
-                    st.session_state.alert_logs.insert(0, {
-                        "Time": datetime.now().strftime("%H:%M:%S"),
-                        "Violation / Hazard": a
-                    })
-                st.session_state.alert_logs = st.session_state.alert_logs[:20]
-
-            if st.session_state.alert_logs:
-                log_placeholder.dataframe(pd.DataFrame(st.session_state.alert_logs), use_container_width=True, hide_index=True)
-        else:
-            # Ensure fire buzz turns off if camera is stopped
-            update_alarm_audio(sound_placeholder, False, False)
-
-    live_alert_monitor()
+        live_alert_panel()
 
 # --- MODE 2: BROWSER CAMERA SNAPSHOT (PHOTO) ---
 elif input_mode == "Browser Camera Snapshot (Photo)":
     with col1:
         img_file = st.camera_input("Capture Photo from Webcam / Mobile Camera")
+        video_placeholder = st.empty()
+    with col2:
+        st.subheader("🚨 Live Safety Alerts")
+        alert_banner = st.empty()
+        log_placeholder = st.empty()
+        sound_placeholder = st.empty()
+
     if img_file is not None:
         file_bytes = np.asarray(bytearray(img_file.read()), dtype=np.uint8)
         frame = cv2.imdecode(file_bytes, 1)
         frame = cv2.resize(frame, (800, 450))
         annotated, alerts, fire_detected = process_frame(frame, current_cfg)
         video_placeholder.image(cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB), use_container_width=True)
+
         if fire_detected:
             alert_banner.error("🔥 " + " | ".join(alerts))
         elif alerts:
@@ -481,21 +495,17 @@ elif input_mode == "Browser Camera Snapshot (Photo)":
         else:
             alert_banner.success("✅ Safe — No Hazards Detected")
 
-        if enable_sound:
-            update_alarm_audio(sound_placeholder, fire_detected, len(alerts) > 0 and not fire_detected)
+        update_alarm_effects(sound_placeholder, fire_detected, len(alerts) > 0 and not fire_detected, enable_sound)
 
         if alerts:
             for a in alerts:
-                st.session_state.alert_logs.insert(0, {
-                    "Time": datetime.now().strftime("%H:%M:%S"),
-                    "Violation / Hazard": a
-                })
+                st.session_state.alert_logs.insert(0, {"Time": datetime.now().strftime("%H:%M:%S"), "Violation / Hazard": a})
             st.session_state.alert_logs = st.session_state.alert_logs[:20]
         if st.session_state.alert_logs:
             log_placeholder.dataframe(pd.DataFrame(st.session_state.alert_logs), use_container_width=True, hide_index=True)
 
 # --- HELPER FOR VIDEO FILE / RTSP ---
-def run_video_stream(cap):
+def run_video_stream(cap, video_placeholder, alert_banner, log_placeholder, sound_placeholder):
     stop_btn = st.button("⏹️ Stop Detection")
 
     while cap.isOpened() and not stop_btn:
@@ -514,44 +524,53 @@ def run_video_stream(cap):
         else:
             alert_banner.success("✅ All Monitored Safety Parameters Normal")
 
-        if enable_sound:
-            update_alarm_audio(sound_placeholder, fire_detected, len(alerts) > 0 and not fire_detected)
-        else:
-            update_alarm_audio(sound_placeholder, False, False)
+        update_alarm_effects(sound_placeholder, fire_detected, len(alerts) > 0 and not fire_detected, enable_sound)
 
         if alerts:
             for a in alerts:
-                st.session_state.alert_logs.insert(0, {
-                    "Time": datetime.now().strftime("%H:%M:%S"),
-                    "Violation / Hazard": a
-                })
+                st.session_state.alert_logs.insert(0, {"Time": datetime.now().strftime("%H:%M:%S"), "Violation / Hazard": a})
             st.session_state.alert_logs = st.session_state.alert_logs[:20]
 
         if st.session_state.alert_logs:
             log_placeholder.dataframe(pd.DataFrame(st.session_state.alert_logs), use_container_width=True, hide_index=True)
 
-    # Turn off fire buzz when video ends or stops
-    update_alarm_audio(sound_placeholder, False, False)
+    update_alarm_effects(sound_placeholder, False, False, False)
     cap.release()
 
 # --- MODE 3: UPLOAD VIDEO CLIP ---
 if input_mode == "Upload Video Clip":
-    uploaded_video = st.file_uploader("Upload Plant CCTV / Safety Clip", type=["mp4", "avi", "mov"])
+    with col1:
+        uploaded_video = st.file_uploader("Upload Plant CCTV / Safety Clip", type=["mp4", "avi", "mov"])
+        video_placeholder = st.empty()
+    with col2:
+        st.subheader("🚨 Live Safety Alerts")
+        alert_banner = st.empty()
+        log_placeholder = st.empty()
+        sound_placeholder = st.empty()
+
     if uploaded_video is not None:
         tfile = tempfile.NamedTemporaryFile(delete=False)
         tfile.write(uploaded_video.read())
         if st.button("▶️ Start AI Safety Analysis"):
             cap = cv2.VideoCapture(tfile.name)
-            run_video_stream(cap)
+            run_video_stream(cap, video_placeholder, alert_banner, log_placeholder, sound_placeholder)
 
 # --- MODE 4: LIVE CCTV / RTSP (LOCAL PC) ---
 elif input_mode == "Live CCTV / RTSP (Local PC)":
-    st.info("Use `0` for your local laptop webcam, or paste a CCTV URL like `rtsp://user:pass@192.168.1.50:554/stream1`.")
-    cam_source = st.text_input("Camera Index or RTSP URL", value="0")
+    with col1:
+        st.info("Use `0` for your local laptop webcam, or paste a CCTV URL like `rtsp://user:pass@192.168.1.50:554/stream1`.")
+        cam_source = st.text_input("Camera Index or RTSP URL", value="0")
+        video_placeholder = st.empty()
+    with col2:
+        st.subheader("🚨 Live Safety Alerts")
+        alert_banner = st.empty()
+        log_placeholder = st.empty()
+        sound_placeholder = st.empty()
+
     if st.button("▶️ Connect & Start Monitoring"):
         src = int(cam_source) if cam_source.isdigit() else cam_source
         cap = cv2.VideoCapture(src)
         if not cap.isOpened():
             st.error("Could not open camera/RTSP stream. Make sure you are running locally and the URL is reachable.")
         else:
-            run_video_stream(cap)
+            run_video_stream(cap, video_placeholder, alert_banner, log_placeholder, sound_placeholder)
