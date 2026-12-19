@@ -337,7 +337,7 @@ if input_mode == "Live Browser Video (Webcam / Mobile)":
             return av.VideoFrame.from_ndarray(annotated, format="bgr24")
 
     # PASTE YOUR METERED.CA TURN CREDENTIALS BELOW
-    rtc_g = RTCConfiguration({
+  rtc_config = RTCConfiguration({
         "iceServers": [
             {"urls": ["stun:stun.relay.metered.ca:80"]},
             {
