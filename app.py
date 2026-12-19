@@ -209,14 +209,25 @@ def process_frame(frame, prev_brightness, cfg):
                                             cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 100, 255), 2)
                                 break
 
-    # 3. Module 2: Fire & Smoke/Steam Heuristic
+# 3. Module 2: Fire & Flame Detection (Sensitive enough for lighter / demo clips)
     if cfg["mod_fire"]:
         hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-        fire_mask = cv2.inRange(hsv, (0, 160, 210), (25, 255, 255))
-        fire_ratio = np.sum(fire_mask > 0) / (h * w)
-        if fire_ratio > 0.015:
-            alerts.append("CRITICAL: Open Flame / Fire Detected!")
+        # Detect bright orange/yellow/red flame pixels
+        fire_mask = cv2.inRange(hsv, (0, 100, 220), (35, 255, 255))
+        fire_mask = cv2.dilate(fire_mask, None, iterations=2)
+        contours, _ = cv2.findContours(fire_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
+        fire_found = False
+        for cnt in contours:
+            if cv2.contourArea(cnt) > 400:  # Triggers even on a small lighter flame
+                fx, fy, fw, fh = cv2.boundingRect(cnt)
+                cv2.rectangle(frame, (fx, fy), (fx + fw, fy + fh), (0, 0, 255), 2)
+                cv2.putText(frame, "FIRE!", (fx, max(45, fy - 8)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 0, 255), 2)
+                fire_found = True
+
+        if fire_found:
+            alerts.append("CRITICAL: Open Flame / Fire Detected!")
     # 4. Module 7: Arc Flash Sudden Brightness Spike
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     curr_brightness = float(np.mean(gray))
