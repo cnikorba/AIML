@@ -3,3 +3,5 @@ ultralytics
 opencv-python-headless
 numpy
 pandas
+streamlit-webrtc
+av
