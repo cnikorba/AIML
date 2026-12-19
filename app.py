@@ -19,18 +19,17 @@ st.set_page_config(
 )
 
 st.title("🛡️ AI/ML Edge Vision Safety Camera System")
-st.caption("Real-Time Human Safety, PPE, Ergonomics, BBS, Fire/Steam & Electrical Hazard Monitoring")
+st.caption("Real-Time PPE, Fire/Flame, Ergonomics & Behavior-Based Safety (BBS) Monitoring")
 
 # --- LOAD AI MODELS (CACHED) ---
 @st.cache_resource
 def load_models():
     det_model = YOLO("yolov8n.pt")        # Person, Phone, Food/Drink
-    pose_model = YOLO("yolov8n-pose.pt")  # Skeleton for Ergonomics, Sleepy, Sleeping, Smoking
+    pose_model = YOLO("yolov8n-pose.pt")  # Skeleton for Helmet ROI, Sleeping, BBS, Ergonomics
     return det_model, pose_model
 
 det_model, pose_model = load_models()
 
-# Food & drink COCO labels for Eating detection
 FOOD_ITEMS = {"bottle", "cup", "banana", "apple", "sandwich", "orange", "donut", "cake", "pizza", "bowl", "fork", "spoon"}
 
 # --- BROWSER SOUND ALARM (WEB AUDIO API) ---
@@ -58,6 +57,29 @@ def play_alarm_sound(sound_placeholder):
     with sound_placeholder:
         components.html(alarm_js, height=0, width=0)
 
+# --- HELPER: IMPROVED HELMET COLOR CHECK (ALL INDUSTRIAL COLORS) ---
+def has_safety_helmet(roi):
+    if roi is None or roi.size == 0:
+        return False
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    # 1. Yellow / Orange / Green / Blue / Red bright helmets
+    colored_helmet = cv2.inRange(hsv, (0, 65, 110), (180, 255, 255))
+    # 2. White / Light-Grey industrial hard hats (low saturation, high brightness)
+    white_helmet = cv2.inRange(hsv, (0, 0, 185), (180, 45, 255))
+    combined = cv2.bitwise_or(colored_helmet, white_helmet)
+    ratio = np.sum(combined > 0) / (roi.shape[0] * roi.shape[1])
+    return ratio > 0.22
+
+# --- HELPER: HIGH-VIS VEST CHECK ---
+def has_safety_vest(roi):
+    if roi is None or roi.size == 0:
+        return False
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    # Fluorescent yellow-green (20-45) or high-vis orange (5-20)
+    vest_mask = cv2.inRange(hsv, (5, 110, 130), (45, 255, 255))
+    ratio = np.sum(vest_mask > 0) / (roi.shape[0] * roi.shape[1])
+    return ratio > 0.15
+
 # --- SIDEBAR CONTROLS ---
 st.sidebar.header("1. Input Source")
 input_mode = st.sidebar.radio(
@@ -71,17 +93,16 @@ input_mode = st.sidebar.radio(
 )
 
 st.sidebar.header("2. Active Safety Modules")
-mod_ppe = st.sidebar.checkbox("1. General PPE (Helmet/Vest)", value=True)
-mod_fire = st.sidebar.checkbox("2. Fire, Smoke & Steam Leak", value=True)
-mod_ergo = st.sidebar.checkbox("3. Ergonomics (Spine Bend)", value=True)
-mod_bbs = st.sidebar.checkbox("4. Behavior Safety (Mobile, Sleepy/Sleeping, Smoking, Eating)", value=True)
-mod_elec_zone = st.sidebar.checkbox("5. Electrical Live-Zone Geofence", value=True)
-mod_elec_ppe = st.sidebar.checkbox("6. Electrical PPE Gate Check", value=False)
-mod_arc = st.sidebar.checkbox("7. Arc Flash Protection", value=True)
+mod_helmet = st.sidebar.checkbox("1. Safety Helmet Detection", value=True)
+mod_vest = st.sidebar.checkbox("2. High-Vis Safety Vest Check", value=False)
+mod_fire = st.sidebar.checkbox("3. Fire & Open Flame Detection", value=True)
+mod_ergo = st.sidebar.checkbox("4. Ergonomics (Spine Bend / Overhead Reach)", value=True)
+mod_bbs = st.sidebar.checkbox("5. Behavior Safety (Sleeping, Sleepy, Mobile, Smoking, Eating)", value=True)
+mod_crowd = st.sidebar.checkbox("6. Overcrowding Alert", value=True)
+max_workers = st.sidebar.slider("Max Allowed Workers in Frame", 1, 10, 3)
 
 st.sidebar.header("3. Alarm Settings")
 enable_sound = st.sidebar.checkbox("🔊 Enable Sound Alarm", value=True)
-zone_x_pct = st.sidebar.slider("Live Zone / Arc Boundary X (%)", 50, 90, 65)
 
 st.sidebar.header("4. Optional Custom Model")
 custom_model_file = st.sidebar.file_uploader("Upload Custom PPE/Smoking/Fire (.pt)", type=["pt"])
@@ -93,19 +114,10 @@ if custom_model_file is not None:
     st.sidebar.success("Custom model loaded!")
 
 # --- FRAME PROCESSING ENGINE ---
-def process_frame(frame, prev_brightness, cfg):
+def process_frame(frame, cfg):
     alerts = []
     h, w, _ = frame.shape
-    zone_x = int(w * (cfg["zone_x_pct"] / 100.0))
-
-    # Draw Virtual Red Geofence (Modules 5 & 7)
-    if cfg["mod_elec_zone"] or cfg["mod_arc"]:
-        overlay = frame.copy()
-        cv2.rectangle(overlay, (zone_x, 0), (w, h), (0, 0, 255), -1)
-        cv2.addWeighted(overlay, 0.18, frame, 0.82, 0, frame)
-        cv2.line(frame, (zone_x, 0), (zone_x, h), (0, 0, 255), 3)
-        cv2.putText(frame, "LIVE / ARC-FLASH BOUNDARY", (zone_x + 10, 65),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 255), 2)
+    person_count = 0
 
     # 1. Object Detection (Persons, Cell Phones, Eating/Drinking)
     det_results = det_model(frame, conf=0.4, verbose=False)[0]
@@ -114,112 +126,148 @@ def process_frame(frame, prev_brightness, cfg):
         label = det_model.names[cls_id]
         x1, y1, x2, y2 = map(int, box.xyxy[0])
 
-        # Module 4: BBS - Cell Phone Usage
-        if cfg["mod_bbs"] and label == "cell phone":
+        if label == "person":
+            person_count += 1
+            cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 220, 0), 2)
+
+            # High-Vis Vest Check (Torso area)
+            if cfg["mod_vest"] and cfg["custom_model"] is None:
+                ty1 = y1 + int((y2 - y1) * 0.28)
+                ty2 = y1 + int((y2 - y1) * 0.68)
+                torso_roi = frame[max(0, ty1):min(h, ty2), max(0, x1):min(w, x2)]
+                if not has_safety_vest(torso_roi):
+                    cv2.putText(frame, "NO SAFETY VEST", (x1, min(h - 10, y2 - 10)),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 140, 255), 2)
+                    alerts.append("PPE Alert: No High-Vis Vest")
+
+        # BBS: Mobile Phone Usage
+        elif cfg["mod_bbs"] and label == "cell phone":
             cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 165, 255), 2)
             cv2.putText(frame, "BBS: USING MOBILE", (x1, max(45, y1 - 8)),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 165, 255), 2)
             alerts.append("BBS: Using Mobile Phone")
 
-        # Module 4: BBS - Eating / Drinking
-        if cfg["mod_bbs"] and label in FOOD_ITEMS:
+        # BBS: Eating / Drinking
+        elif cfg["mod_bbs"] and label in FOOD_ITEMS:
             cv2.rectangle(frame, (x1, y1), (x2, y2), (255, 140, 0), 2)
             cv2.putText(frame, f"BBS: EATING ({label})", (x1, max(45, y1 - 8)),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 140, 0), 2)
             alerts.append(f"BBS: Eating/Drinking ({label})")
 
-        # Person Checks
-        if label == "person":
-            cx, cy = (x1 + x2) // 2, y2
-            box_color = (0, 255, 0)
+    # Overcrowding Check
+    if cfg["mod_crowd"] and person_count > cfg["max_workers"]:
+        alerts.append(f"BBS: Overcrowding ({person_count} workers detected)")
 
-            # Module 5: Electrical Live-Zone Breach
-            if cfg["mod_elec_zone"] and cx > zone_x:
-                box_color = (0, 0, 255)
-                alerts.append("CRITICAL: Live Zone / MAD Breach!")
-                cv2.putText(frame, "MAD BREACH!", (x1, max(45, y1 - 10)),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 0, 255), 2)
-
-            # Module 1 & 6: Demo PPE Heuristic (if no custom .pt uploaded)
-            if (cfg["mod_ppe"] or cfg["mod_elec_ppe"]) and cfg["custom_model"] is None:
-                head_h = max(10, int((y2 - y1) * 0.2))
-                head_roi = frame[max(0, y1):min(h, y1 + head_h), max(0, x1):min(w, x2)]
-                if head_roi.size > 0:
-                    hsv_head = cv2.cvtColor(head_roi, cv2.COLOR_BGR2HSV)
-                    bright_mask = cv2.inRange(hsv_head, (0, 70, 140), (180, 255, 255))
-                    helmet_ratio = np.sum(bright_mask > 0) / (head_roi.shape[0] * head_roi.shape[1])
-                    if helmet_ratio < 0.12:
-                        tag = "NO ARC HOOD/PPE" if cfg["mod_elec_ppe"] else "NO HELMET"
-                        cv2.putText(frame, tag, (x1, min(h - 10, y2 - 10)),
-                                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 140, 255), 2)
-                        alerts.append(f"PPE Alert: {tag}")
-
-            cv2.rectangle(frame, (x1, y1), (x2, y2), box_color, 2)
-
-    # 2. Pose Estimation (Ergonomics, Sleepy, Sleeping, Smoking — NO Face Blurring)
-    if cfg["mod_ergo"] or cfg["mod_bbs"]:
-        pose_results = pose_model(frame, conf=0.4, verbose=False)[0]
+    # 2. Pose Estimation (Accurate Helmet ROI, Sleeping, Sleepy, Smoking, Ergonomics, Overhead Reach)
+    if cfg["mod_helmet"] or cfg["mod_ergo"] or cfg["mod_bbs"]:
+        pose_results = pose_model(frame, conf=0.35, verbose=False)[0]
         if pose_results.keypoints is not None:
             for kp in pose_results.keypoints.data:
                 kp = kp.cpu().numpy()
                 if len(kp) < 13:
                     continue
 
-                # Shoulders (5,6) and Hips (11,12)
-                if kp[5][2] > 0.3 and kp[6][2] > 0.3 and kp[11][2] > 0.3 and kp[12][2] > 0.3:
+                # --- A. IMPROVED HELMET DETECTION (Uses exact head/ear/eye keypoints) ---
+                if cfg["mod_helmet"] and cfg["custom_model"] is None:
+                    head_pts = kp[0:5]  # Nose, L-Eye, R-Eye, L-Ear, R-Ear
+                    valid_head = head_pts[head_pts[:, 2] > 0.3]
+                    if len(valid_head) >= 2:
+                        hx_min = int(np.min(valid_head[:, 0]))
+                        hx_max = int(np.max(valid_head[:, 0]))
+                        hy_min = int(np.min(valid_head[:, 1]))
+                        head_w = max(40, hx_max - hx_min)
+
+                        # Region directly on top of the forehead/crown
+                        ry1 = max(0, hy_min - int(head_w * 0.95))
+                        ry2 = max(0, hy_min - int(head_w * 0.1))
+                        rx1 = max(0, hx_min - int(head_w * 0.2))
+                        rx2 = min(w, hx_max + int(head_w * 0.2))
+
+                        if ry2 > ry1 and rx2 > rx1:
+                            helmet_roi = frame[ry1:ry2, rx1:rx2]
+                            if has_safety_helmet(helmet_roi):
+                                cv2.rectangle(frame, (rx1, ry1), (rx2, ry2), (0, 255, 0), 2)
+                                cv2.putText(frame, "HELMET OK", (rx1, max(45, ry1 - 6)),
+                                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2)
+                            else:
+                                cv2.rectangle(frame, (rx1, ry1), (rx2, ry2), (0, 0, 255), 2)
+                                cv2.putText(frame, "NO HELMET!", (rx1, max(45, ry1 - 6)),
+                                            cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 255), 2)
+                                alerts.append("PPE Alert: No Safety Helmet")
+
+                # --- B. SLEEPING, SLEEPY & ERGONOMICS ---
+                has_shoulders = kp[5][2] > 0.3 and kp[6][2] > 0.3
+                has_hips = kp[11][2] > 0.3 and kp[12][2] > 0.3
+
+                if has_shoulders:
                     sh_x, sh_y = (kp[5][0] + kp[6][0]) / 2, (kp[5][1] + kp[6][1]) / 2
-                    hip_x, hip_y = (kp[11][0] + kp[12][0]) / 2, (kp[11][1] + kp[12][1]) / 2
-                    torso_len = math.hypot(sh_x - hip_x, sh_y - hip_y) + 1e-6
-                    angle = math.degrees(math.atan2(abs(sh_x - hip_x), abs(sh_y - hip_y) + 1e-6))
+                    sh_width = math.hypot(kp[5][0] - kp[6][0], kp[5][1] - kp[6][1]) + 1e-6
 
-                    line_color = (0, 255, 0)
-                    # Sleeping / Lying Down / Man-Down
-                    if cfg["mod_bbs"] and angle > 68:
-                        line_color = (0, 0, 255)
-                        alerts.append("BBS EMERGENCY: Sleeping / Man-Down!")
-                        cv2.putText(frame, "SLEEPING / MAN-DOWN!", (int(sh_x), max(45, int(sh_y) - 15)),
-                                    cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 0, 255), 2)
-                    # Ergonomics Spine Bend
-                    elif cfg["mod_ergo"] and angle > 42:
-                        line_color = (0, 165, 255)
-                        alerts.append(f"Ergonomics: High Spine Bend ({int(angle)} deg)")
-                        cv2.putText(frame, f"BAD POSTURE ({int(angle)} deg)", (int(sh_x), max(45, int(sh_y) - 10)),
-                                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 165, 255), 2)
-
-                    cv2.line(frame, (int(sh_x), int(sh_y)), (int(hip_x), int(hip_y)), line_color, 3)
-
-                    # Sleepy / Nodding Off (Nose drops down near or below shoulder line)
-                    if cfg["mod_bbs"] and kp[0][2] > 0.3 and angle <= 42:
+                    # Seated Sleeping / Head-on-Desk / Sleepy Check (Works even when hips aren't visible)
+                    if cfg["mod_bbs"] and kp[0][2] > 0.3:
                         nose_x, nose_y = kp[0][0], kp[0][1]
-                        if (sh_y - nose_y) < (torso_len * 0.12):
+                        head_drop = sh_y - nose_y  # Smaller or negative means head dropped down
+
+                        if head_drop < (sh_width * 0.08):
+                            alerts.append("BBS EMERGENCY: Worker Sleeping / Head Down!")
+                            cv2.putText(frame, "SLEEPING!", (int(nose_x) - 35, max(45, int(nose_y) - 15)),
+                                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
+                        elif head_drop < (sh_width * 0.25):
                             alerts.append("BBS: Sleepy / Drowsy Posture")
-                            cv2.putText(frame, "SLEEPY / NODDING OFF", (int(nose_x) - 40, max(45, int(nose_y) - 15)),
+                            cv2.putText(frame, "SLEEPY / DROWSY", (int(nose_x) - 40, max(45, int(nose_y) - 15)),
                                         cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 165, 255), 2)
 
-                # Cigarette / Smoking Heuristic (Wrist 9 or 10 held right near Nose/Mouth 0)
+                    # Unsafe Overhead Reaching (Wrist raised well above shoulder & head)
+                    if cfg["mod_ergo"] and kp[0][2] > 0.3:
+                        nose_y = kp[0][1]
+                        for wrist_idx in (9, 10):
+                            if kp[wrist_idx][2] > 0.35 and kp[wrist_idx][1] < (nose_y - sh_width * 0.35):
+                                alerts.append("Ergonomics: Unsafe Overhead Reaching")
+                                cv2.putText(frame, "OVERHEAD REACH RISK", (int(kp[wrist_idx][0]) - 40, max(45, int(kp[wrist_idx][1]))),
+                                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 165, 255), 2)
+                                break
+
+                    # Full-body Spine Bend & Lying Down / Man-Down
+                    if has_hips:
+                        hip_x, hip_y = (kp[11][0] + kp[12][0]) / 2, (kp[11][1] + kp[12][1]) / 2
+                        angle = math.degrees(math.atan2(abs(sh_x - hip_x), abs(sh_y - hip_y) + 1e-6))
+
+                        line_color = (0, 255, 0)
+                        if cfg["mod_bbs"] and angle > 65:
+                            line_color = (0, 0, 255)
+                            alerts.append("BBS EMERGENCY: Sleeping / Man-Down!")
+                            cv2.putText(frame, "SLEEPING / MAN-DOWN!", (int(sh_x), max(45, int(sh_y) - 15)),
+                                        cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 0, 255), 2)
+                        elif cfg["mod_ergo"] and angle > 42:
+                            line_color = (0, 165, 255)
+                            alerts.append(f"Ergonomics: High Spine Bend ({int(angle)} deg)")
+                            cv2.putText(frame, f"BAD POSTURE ({int(angle)} deg)", (int(sh_x), max(45, int(sh_y) - 10)),
+                                        cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 165, 255), 2)
+
+                        cv2.line(frame, (int(sh_x), int(sh_y)), (int(hip_x), int(hip_y)), line_color, 3)
+
+                # --- C. SMOKING / CIGARETTE (Hand-to-Mouth) ---
                 if cfg["mod_bbs"] and kp[0][2] > 0.3:
                     nose_x, nose_y = kp[0][0], kp[0][1]
                     for wrist_idx in (9, 10):
                         if kp[wrist_idx][2] > 0.3:
                             wx, wy = kp[wrist_idx][0], kp[wrist_idx][1]
-                            dist = math.hypot(wx - nose_x, wy - nose_y)
-                            if dist < 45:
+                            if math.hypot(wx - nose_x, wy - nose_y) < 45:
                                 alerts.append("BBS: Possible Smoking / Hand-to-Mouth")
-                                cv2.putText(frame, "CHECK: SMOKING / CIGARETTE", (int(nose_x) - 40, min(h - 10, int(nose_y) + 25)),
+                                cv2.putText(frame, "CHECK: SMOKING / CIGARETTE", (int(nose_x) - 45, min(h - 10, int(nose_y) + 25)),
                                             cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 100, 255), 2)
                                 break
 
-# 3. Module 2: Fire & Flame Detection (Sensitive enough for lighter / demo clips)
+    # 3. Sensitive Fire & Flame Detection
     if cfg["mod_fire"]:
         hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-        # Detect bright orange/yellow/red flame pixels
         fire_mask = cv2.inRange(hsv, (0, 100, 220), (35, 255, 255))
         fire_mask = cv2.dilate(fire_mask, None, iterations=2)
         contours, _ = cv2.findContours(fire_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
         fire_found = False
         for cnt in contours:
-            if cv2.contourArea(cnt) > 400:  # Triggers even on a small lighter flame
+            if cv2.contourArea(cnt) > 400:
                 fx, fy, fw, fh = cv2.boundingRect(cnt)
                 cv2.rectangle(frame, (fx, fy), (fx + fw, fy + fh), (0, 0, 255), 2)
                 cv2.putText(frame, "FIRE!", (fx, max(45, fy - 8)),
@@ -228,14 +276,8 @@ def process_frame(frame, prev_brightness, cfg):
 
         if fire_found:
             alerts.append("CRITICAL: Open Flame / Fire Detected!")
-    # 4. Module 7: Arc Flash Sudden Brightness Spike
-    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-    curr_brightness = float(np.mean(gray))
-    if cfg["mod_arc"] and prev_brightness is not None:
-        if (curr_brightness - prev_brightness) > 45 and curr_brightness > 200:
-            alerts.append("EMERGENCY: Arc Flash Event Detected!")
 
-    # 5. Custom Uploaded Model (if provided)
+    # 4. Custom Uploaded Model (if provided)
     if cfg["custom_model"] is not None:
         c_res = cfg["custom_model"](frame, conf=0.4, verbose=False)[0]
         frame = c_res.plot()
@@ -246,7 +288,7 @@ def process_frame(frame, prev_brightness, cfg):
 
     alerts = list(set(alerts))
 
-    # Draw Top Status Bar Directly on Frame (Visible in Live Video)
+    # Draw Top Status Bar Directly on Frame
     if alerts:
         cv2.rectangle(frame, (0, 0), (w, 34), (0, 0, 200), -1)
         banner_text = "ALERT: " + " | ".join(alerts)[:85]
@@ -256,17 +298,16 @@ def process_frame(frame, prev_brightness, cfg):
         cv2.putText(frame, "STATUS: ALL SAFETY PARAMETERS NORMAL", (10, 24),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2)
 
-    return frame, alerts, curr_brightness
+    return frame, alerts
 
 current_cfg = {
-    "mod_ppe": mod_ppe,
+    "mod_helmet": mod_helmet,
+    "mod_vest": mod_vest,
     "mod_fire": mod_fire,
     "mod_ergo": mod_ergo,
     "mod_bbs": mod_bbs,
-    "mod_elec_zone": mod_elec_zone,
-    "mod_elec_ppe": mod_elec_ppe,
-    "mod_arc": mod_arc,
-    "zone_x_pct": zone_x_pct,
+    "mod_crowd": mod_crowd,
+    "max_workers": max_workers,
     "custom_model": custom_model,
 }
 
@@ -285,19 +326,17 @@ if "alert_logs" not in st.session_state:
 
 # --- MODE 1: LIVE BROWSER VIDEO (WEBRTC) ---
 if input_mode == "Live Browser Video (Webcam / Mobile)":
-    st.info("Click **START** below and allow camera permission. If your corporate/plant Wi-Fi blocks live WebRTC video, use **Browser Camera Snapshot (Photo)** or **Upload Video Clip**.")
-
     class SafetyVideoProcessor(VideoProcessorBase):
         def __init__(self):
-            self.prev_brightness = None
             self.cfg = current_cfg
 
         def recv(self, frame):
             img = frame.to_ndarray(format="bgr24")
             img = cv2.resize(img, (640, 360))
-            annotated, _, self.prev_brightness = process_frame(img, self.prev_brightness, self.cfg)
+            annotated, _ = process_frame(img, self.cfg)
             return av.VideoFrame.from_ndarray(annotated, format="bgr24")
 
+    # PASTE YOUR METERED.CA TURN CREDENTIALS BELOW
     rtc_config = RTCConfiguration({
         "iceServers": [
             {"urls": ["stun:stun.relay.metered.ca:80"]},
@@ -308,8 +347,8 @@ if input_mode == "Live Browser Video (Webcam / Mobile)":
                     "turn:global.relay.metered.ca:443",
                     "turns:global.relay.metered.ca:443?transport=tcp",
                 ],
-                "username": "767c6fe409266e9c694f245c",
-                "credential": "4iYknJRvs5gXAdtR",
+                "username": "PASTE_YOUR_USERNAME_HERE",
+                "credential": "PASTE_YOUR_PASSWORD_HERE",
             },
         ]
     })
@@ -333,7 +372,7 @@ elif input_mode == "Browser Camera Snapshot (Photo)":
         file_bytes = np.asarray(bytearray(img_file.read()), dtype=np.uint8)
         frame = cv2.imdecode(file_bytes, 1)
         frame = cv2.resize(frame, (800, 450))
-        annotated, alerts, _ = process_frame(frame, None, current_cfg)
+        annotated, alerts = process_frame(frame, current_cfg)
         video_placeholder.image(cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB), use_container_width=True)
         if alerts:
             alert_banner.error(" | ".join(alerts))
@@ -353,7 +392,6 @@ elif input_mode == "Browser Camera Snapshot (Photo)":
 
 # --- HELPER FOR VIDEO FILE / RTSP ---
 def run_video_stream(cap):
-    prev_brightness = None
     last_alarm_time = 0
     stop_btn = st.button("⏹️ Stop Detection")
 
@@ -363,7 +401,7 @@ def run_video_stream(cap):
             break
 
         frame = cv2.resize(frame, (800, 450))
-        annotated, alerts, prev_brightness = process_frame(frame, prev_brightness, current_cfg)
+        annotated, alerts = process_frame(frame, current_cfg)
 
         video_placeholder.image(cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB), use_container_width=True)
 
