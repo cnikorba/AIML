@@ -320,16 +320,16 @@ def process_frame(frame, cfg):
                                             cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 100, 255), 2)
                                 break
 
-    # 3. Accurate Fire Detection
+  # 3. Module 2: Fire & Smoke/Steam Heuristic
     if cfg["mod_fire"]:
-        fire_boxes = detect_fire(frame)
-        for (fx, fy, fw, fh) in fire_boxes:
-            cv2.rectangle(frame, (fx, fy), (fx + fw, fy + fh), (0, 0, 255), 3)
-            cv2.putText(frame, "FIRE DETECTED!", (fx, max(45, fy - 8)),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 0, 255), 2)
+        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        fire_mask = cv2.inRange(hsv, (0, 160, 210), (25, 255, 255))
+        fire_ratio = np.sum(fire_mask > 0) / (h * w)
+        if fire_ratio > 0.015:
             fire_detected = True
-        if fire_detected:
-            alerts.insert(0, "CRITICAL: FIRE DETECTED!")
+            alerts.insert(0, "CRITICAL: Open Flame / Fire Detected!")
+            cv2.putText(frame, "FIRE DETECTED!", (20, 65),
+                        cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 255), 3)
 
     # 4. Custom Uploaded Model
     if cfg["custom_model"] is not None:
