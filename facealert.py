@@ -82,7 +82,7 @@ def _send_email(person_name, violation, frame_bgr=None):
     )
 
     if frame_bgr is not None:
-        ok, buf = cv2.imencode(".jpg", frame_bgr)
+        ok, buf = cv2.imencode(".jpg", frame_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
         if ok:
             msg.add_attachment(
                 buf.tobytes(),
@@ -92,9 +92,17 @@ def _send_email(person_name, violation, frame_bgr=None):
             )
 
     clean_pw = APP_PASSWORD.replace(" ", "")
-    with smtplib.SMTP_SSL("smtp.gmail.com", 465) as smtp:
-        smtp.login(SENDER_EMAIL, clean_pw)
-        smtp.send_message(msg)
+    try:
+        with smtplib.SMTP("smtp.gmail.com", 587, timeout=20) as smtp:
+            smtp.ehlo()
+            smtp.starttls()
+            smtp.ehlo()
+            smtp.login(SENDER_EMAIL, clean_pw)
+            smtp.send_message(msg)
+    except Exception:
+        with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=20) as smtp:
+            smtp.login(SENDER_EMAIL, clean_pw)
+            smtp.send_message(msg)
 
 
 def send_test_email():
