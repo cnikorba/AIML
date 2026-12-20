@@ -362,7 +362,7 @@ def process_frame(frame, cfg):
 prefix = f"{detected_name}: " if (is_violation and detected_name) else ""
 label_text = prefix + (" | ".join(tags) if tags else "PERSON")
         cv2.putText(frame, label_text, (px1, max(20, py1 - 8)),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, box_color, 2)
+        cv2.FONT_HERSHEY_SIMPLEX, 0.55, box_color, 2)
 
         # --- TRIGGER FACE-ID EMAIL ALERT ON VIOLATION ---
         if is_violation and cfg["enable_email_alerts"]:
