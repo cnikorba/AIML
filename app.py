@@ -12,7 +12,7 @@ from ultralytics import YOLO
 import streamlit.components.v1 as components
 import av
 from streamlit_webrtc import webrtc_streamer, VideoProcessorBase, RTCConfiguration
-from facealert import trigger_violation_alert, get_alert_status, send_test_email
+from facealert import trigger_violation_alert, get_alert_status, send_test_email, get_last_detected_name
 
 # --- PAGE CONFIG ---
 st.set_page_config(
@@ -358,7 +358,9 @@ def process_frame(frame, cfg):
         if cfg["mod_bbs"]:
             tags.append("USING MOBILE" if using_phone else "NO MOBILE")
 
-        label_text = " | ".join(tags) if tags else "PERSON"
+        detected_name = get_last_detected_name()
+prefix = f"{detected_name}: " if (is_violation and detected_name) else ""
+label_text = prefix + (" | ".join(tags) if tags else "PERSON")
         cv2.putText(frame, label_text, (px1, max(20, py1 - 8)),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.55, box_color, 2)
 
@@ -446,6 +448,7 @@ if input_mode == "Live Camera / CCTV (Local or RTSP)":
         video_placeholder = st.empty()
     with col2:
         st.subheader("🚨 Live Safety Alerts")
+        st.info(get_alert_status())
         alert_banner = st.empty()
         log_placeholder = st.empty()
         sound_placeholder = st.empty()
