@@ -7,7 +7,7 @@ from email.message import EmailMessage
 from deepface import DeepFace
 
 SENDER_EMAIL = "saootya2@gmail.com"
-APP_PASSWORD = "YOUR_16_CHAR_APP_PASSWORD"  # Replace with 16-char Gmail App Password
+APP_PASSWORD = "zteo bvxc yvzb rtbb"  # Replace with 16-char Gmail App Password
 RECEIVER_EMAIL = "pvkrishna@ntpc.co.in"     # All violation alerts go here
 
 KNOWN_FACES_DIR = "known_faces"  # Contains vamshi.jpg and srinivas.jpg
