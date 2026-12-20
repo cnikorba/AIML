@@ -17,7 +17,10 @@ _last_sent = {}
 _busy = False
 _status_text = "Idle — waiting for a violation."
 
+_last_name = ""
 
+def get_last_detected_name():
+    return _last_name
 def get_alert_status():
     return _status_text
 
@@ -79,7 +82,8 @@ def _identify_and_email(person_crop, full_frame, violation):
             if len(dfs) > 0 and not dfs[0].empty:
                 matched_path = dfs[0].iloc[0]["identity"]
                 name = os.path.splitext(os.path.basename(matched_path))[0].title()
-
+                global _last_name
+        _last_name = name
         now = time.time()
         if now - _last_sent.get(name, 0) < COOLDOWN_SECONDS:
             _status_text = f"👤 Face: {name} | ⏳ Cooldown active (email already sent recently)"
