@@ -1,11 +1,8 @@
 streamlit
 streamlit-webrtc
 ultralytics
+opencv-python<5
 opencv-python-headless<5
 numpy
 pandas
 av
-deepface
-tf-keras
-opencv-python<5
-opencv-python-headless<5
