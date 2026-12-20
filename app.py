@@ -145,7 +145,14 @@ enable_email_alerts = st.sidebar.checkbox("📧 Auto Face-ID Email Alerts", valu
 long_range_mode = st.sidebar.checkbox("🔍 Long-Range Phone Boost", value=False)
 blur_faces = st.sidebar.checkbox("Privacy Face-Blurring", value=True)
 enable_sound = st.sidebar.checkbox("🔊 Enable Sound Alarm", value=True)
-
+st.sidebar.subheader("📧 Face-ID & Email Status")
+st.sidebar.info(get_alert_status())
+if st.sidebar.button("📨 Send Test Email Now"):
+    ok, msg = send_test_email()
+    if ok:
+        st.sidebar.success(msg)
+    else:
+        st.sidebar.error(msg)
 if helmet_model is None:
     st.sidebar.warning("⚠️ `helmet.pt` not found. Using basic fallback.")
 else:
