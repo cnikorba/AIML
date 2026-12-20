@@ -1,26 +1,25 @@
-from datetime import datetime, timezone, timedelta
-
-IST = timezone(timedelta(hours=5, minutes=30))import os
+import os
 import cv2
 import time
 import smtplib
 import threading
 import numpy as np
+from datetime import datetime, timezone, timedelta
 from email.message import EmailMessage
 
 SENDER_EMAIL = "saootya2@gmail.com"
-APP_PASSWORD = "zteo bvxc yvzb rtbb"  # Replace with your 16-char Gmail App Password
+APP_PASSWORD = "YOUR_16_CHAR_APP_PASSWORD"  # Replace with your 16-char Gmail App Password
 RECEIVER_EMAIL = "pvkrishna@ntpc.co.in"
 
 KNOWN_FACES_DIR = "known_faces"
 COOLDOWN_SECONDS = 120
+IST = timezone(timedelta(hours=5, minutes=30))
 
 _last_sent = {}
 _busy = False
 _status_text = "Idle — waiting for a violation."
 _last_name = ""
 
-# Lightweight OpenCV face detector (no TensorFlow / DeepFace needed)
 _face_cascade = cv2.CascadeClassifier(
     cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
 )
@@ -28,7 +27,6 @@ _known_db = {}
 
 
 def _extract_face_vec(img_bgr):
-    """Extracts a normalized grayscale face vector from an image."""
     if img_bgr is None or img_bgr.size == 0:
         return None
     gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
@@ -37,7 +35,6 @@ def _extract_face_vec(img_bgr):
         x, y, w, h = max(faces, key=lambda f: f[2] * f[3])
         face_roi = gray[y:y + h, x:x + w]
     else:
-        # Fallback to upper-center head region of the person crop
         h, w = gray.shape
         face_roi = gray[int(h * 0.05):int(h * 0.45), int(w * 0.2):int(w * 0.8)]
 
@@ -51,7 +48,6 @@ def _extract_face_vec(img_bgr):
 
 
 def _load_known_faces():
-    """Loads known_faces/*.jpg once into memory."""
     if _known_db or not os.path.exists(KNOWN_FACES_DIR):
         return
     for fname in os.listdir(KNOWN_FACES_DIR):
@@ -73,6 +69,7 @@ def get_last_detected_name():
 
 
 def _send_email(person_name, violation, frame_bgr=None):
+    now_ist = datetime.now(IST).strftime("%Y-%m-%d %I:%M:%S %p IST")
     msg = EmailMessage()
     msg["Subject"] = f"⚠️ Safety Violation Alert: {person_name} ({violation})"
     msg["From"] = SENDER_EMAIL
@@ -81,7 +78,7 @@ def _send_email(person_name, violation, frame_bgr=None):
         f"Safety Violation Detected!\n\n"
         f"Identified Person : {person_name}\n"
         f"Violation Type    : {violation}\n"
-        f"Time              : {datetime.now(IST).strftime('%Y-%m-%d %I:%M:%S %p IST')}\n"
+        f"Time              : {now_ist}\n"
     )
 
     if frame_bgr is not None:
@@ -140,7 +137,8 @@ def _identify_and_email(person_crop, full_frame, violation):
         _status_text = f"👤 Face: {name} | 📤 Sending email to {RECEIVER_EMAIL}..."
         _send_email(name, violation, full_frame)
         _last_sent[name] = now
-        _status_text = f"✅ Face: {name} | Email SENT ({violation}) at {datetime.now(IST).strftime('%I:%M:%S %p IST')}"
+        now_str = datetime.now(IST).strftime("%I:%M:%S %p IST")
+        _status_text = f"✅ Face: {name} | Email SENT ({violation}) at {now_str}"
         print(_status_text)
     except Exception as e:
         _status_text = f"❌ Face/Email Error: {e}"
