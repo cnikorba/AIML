@@ -1,4 +1,6 @@
-import os
+from datetime import datetime, timezone, timedelta
+
+IST = timezone(timedelta(hours=5, minutes=30))import os
 import cv2
 import time
 import smtplib
@@ -79,7 +81,7 @@ def _send_email(person_name, violation, frame_bgr=None):
         f"Safety Violation Detected!\n\n"
         f"Identified Person : {person_name}\n"
         f"Violation Type    : {violation}\n"
-        f"Time              : {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
+        f"Time              : {datetime.now(IST).strftime('%Y-%m-%d %I:%M:%S %p IST')}\n"
     )
 
     if frame_bgr is not None:
@@ -138,7 +140,7 @@ def _identify_and_email(person_crop, full_frame, violation):
         _status_text = f"👤 Face: {name} | 📤 Sending email to {RECEIVER_EMAIL}..."
         _send_email(name, violation, full_frame)
         _last_sent[name] = now
-        _status_text = f"✅ Face: {name} | Email SENT ({violation}) at {time.strftime('%H:%M:%S')}"
+        _status_text = f"✅ Face: {name} | Email SENT ({violation}) at {datetime.now(IST).strftime('%I:%M:%S %p IST')}"
         print(_status_text)
     except Exception as e:
         _status_text = f"❌ Face/Email Error: {e}"
