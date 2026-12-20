@@ -12,6 +12,7 @@ from ultralytics import YOLO
 import streamlit.components.v1 as components
 import av
 from streamlit_webrtc import webrtc_streamer, VideoProcessorBase, RTCConfiguration
+from facealert import trigger_violation_alert
 
 # --- PAGE CONFIG ---
 st.set_page_config(
@@ -21,7 +22,7 @@ st.set_page_config(
 )
 
 st.title("🛡️ AI/ML Edge Vision Safety Camera System")
-st.caption("Real-Time Monitoring: Helmet | Mobile Phone | Fire | Ergonomics & Man-Down")
+st.caption("Real-Time Monitoring: Helmet | Mobile Phone | Fire | Face-ID Email Alerts")
 
 # --- LOAD AI MODELS (CACHED) ---
 @st.cache_resource
@@ -45,7 +46,6 @@ def update_alarm_effects(sound_placeholder, fire_active, other_alert_active, sou
         const otherOn = {"true" if other_alert_active else "false"};
         const soundEnabled = {"true" if sound_on else "false"};
 
-        // 1. BLINKING RED SCREEN FOR FIRE ALARM
         let overlay = doc.getElementById('fire-red-overlay');
         if (fireOn) {{
             if (!overlay) {{
@@ -65,7 +65,6 @@ def update_alarm_effects(sound_placeholder, fire_active, other_alert_active, sou
             if (overlay) overlay.remove();
         }}
 
-        // 2. SOUND ALARMS
         if (!soundEnabled) {{
             if (w._fireOsc) {{
                 try {{ w._fireOsc.stop(); w._fireOsc.disconnect(); }} catch (e) {{}}
@@ -128,9 +127,9 @@ st.sidebar.header("1. Input Source")
 input_mode = st.sidebar.radio(
     "Select Feed:",
     [
+        "Live Camera / CCTV (Local or RTSP)",
         "Live Browser Video (Laptop / Webcam)",
         "Upload Video Clip",
-        "Live Camera / CCTV (Local or RTSP)",
         "Browser Camera Snapshot"
     ]
 )
@@ -141,13 +140,14 @@ mod_fire = st.sidebar.checkbox("2. Fire & Flame Detection", value=True)
 mod_bbs = st.sidebar.checkbox("3. Mobile Phone & Man-Down", value=True)
 mod_ergo = st.sidebar.checkbox("4. Ergonomics (Spine Bend)", value=True)
 
-st.sidebar.header("3. Range, Privacy & Alarms")
-long_range_mode = st.sidebar.checkbox("🔍 Long-Range Phone Boost (Heavier)", value=False)
+st.sidebar.header("3. Alerts, Privacy & Range")
+enable_email_alerts = st.sidebar.checkbox("📧 Auto Face-ID Email Alerts", value=True)
+long_range_mode = st.sidebar.checkbox("🔍 Long-Range Phone Boost", value=False)
 blur_faces = st.sidebar.checkbox("Privacy Face-Blurring", value=True)
 enable_sound = st.sidebar.checkbox("🔊 Enable Sound Alarm", value=True)
 
 if helmet_model is None:
-    st.sidebar.warning("⚠️ `helmet.pt` not found in repo. Using basic fallback.")
+    st.sidebar.warning("⚠️ `helmet.pt` not found. Using basic fallback.")
 else:
     st.sidebar.caption(f"Helmet classes: {list(helmet_model.names.values())}")
 
@@ -182,11 +182,14 @@ def detect_fire_hsv(frame):
             boxes.append((x, y, x + bw, y + bh))
     return boxes
 
-# --- FRAME PROCESSING ENGINE (FAST & SMOOTH) ---
+# --- FRAME PROCESSING ENGINE ---
 def process_frame(frame, cfg):
     alerts = []
     fire_detected = False
     h, w, _ = frame.shape
+
+    # Save an unblurred copy for Face Recognition before applying Privacy Face-Blurring
+    clean_frame = frame.copy()
 
     # 1. FIRE DETECTION
     if cfg["mod_fire"]:
@@ -226,7 +229,7 @@ def process_frame(frame, cfg):
         elif cls_id == 67:
             global_phones.append((x1, y1, x2, y2))
 
-    # 3. POSE ESTIMATION (Run BEFORE drawing boxes so face blur stays clean)
+    # 3. POSE ESTIMATION (Ergonomics, Man-Down & Face Blur)
     blurred_by_pose = False
     if cfg["mod_ergo"] or cfg["mod_bbs"] or cfg["blur_faces"]:
         pose_results = pose_model.predict(frame, imgsz=480, conf=0.25, verbose=False)[0]
@@ -267,13 +270,12 @@ def process_frame(frame, cfg):
 
                     cv2.line(frame, (int(sh_x), int(sh_y)), (int(hip_x), int(hip_y)), line_color, 3)
 
-    # 4. PERSON CHECKS: HELMET, PHONE & FALLBACK FACE BLUR
+    # 4. PERSON CHECKS: HELMET, PHONE, FALLBACK BLUR & EMAIL ALERT
     for (px1, py1, px2, py2) in persons:
         pw, ph = px2 - px1, py2 - py1
         if pw < 15 or ph < 30:
             continue
 
-        # Fallback Face Blur if pose missed face (e.g., helmet shadow)
         if cfg["blur_faces"] and not blurred_by_pose:
             fx1 = max(0, px1 + int(pw * 0.22))
             fx2 = min(w, px2 - int(pw * 0.22))
@@ -285,7 +287,7 @@ def process_frame(frame, cfg):
         pad_x, pad_y = int(pw * 0.12), int(ph * 0.12)
         cx1, cy1 = max(0, px1 - pad_x), max(0, py1 - pad_y)
         cx2, cy2 = min(w, px2 + pad_x), min(h, py2 + pad_y)
-        person_crop = frame[cy1:cy2, cx1:cx2]
+        person_crop = clean_frame[cy1:cy2, cx1:cx2]
 
         # --- A. HELMET CHECK ---
         helmet_status = None
@@ -307,7 +309,7 @@ def process_frame(frame, cfg):
                     alerts.append("PPE Violation: Person Without Helmet")
             else:
                 head_h = max(10, int(ph * 0.22))
-                head_roi = frame[max(0, py1):min(h, py1 + head_h), max(0, px1):min(w, px2)]
+                head_roi = clean_frame[max(0, py1):min(h, py1 + head_h), max(0, px1):min(w, px2)]
                 if head_roi.size > 0:
                     hsv_head = cv2.cvtColor(head_roi, cv2.COLOR_BGR2HSV)
                     bright_mask = cv2.inRange(hsv_head, (0, 70, 140), (180, 255, 255))
@@ -353,6 +355,15 @@ def process_frame(frame, cfg):
         cv2.putText(frame, label_text, (px1, max(20, py1 - 8)),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.55, box_color, 2)
 
+        # --- TRIGGER FACE-ID EMAIL ALERT ON VIOLATION ---
+        if is_violation and cfg["enable_email_alerts"]:
+            reasons = []
+            if helmet_status == "NO HELMET":
+                reasons.append("No Helmet")
+            if using_phone:
+                reasons.append("Using Mobile Phone")
+            trigger_violation_alert(person_crop, frame, " & ".join(reasons))
+
     # 5. OPTIONAL CUSTOM UPLOADED MODEL
     if cfg["custom_model"] is not None:
         c_res = cfg["custom_model"](frame, conf=0.35, verbose=False)[0]
@@ -373,6 +384,7 @@ current_cfg = {
     "mod_bbs": mod_bbs,
     "long_range_mode": long_range_mode,
     "blur_faces": blur_faces,
+    "enable_email_alerts": enable_email_alerts,
     "custom_model": custom_model,
 }
 
@@ -382,8 +394,65 @@ if "alert_logs" not in st.session_state:
 # --- MAIN UI LAYOUT ---
 col1, col2 = st.columns([2.2, 1])
 
-# --- MODE 1: LIVE BROWSER VIDEO (LAPTOP / WEBCAM) ---
-if input_mode == "Live Browser Video (Laptop / Webcam)":
+# --- HELPER FOR LOCAL WEBCAM / VIDEO FILE / RTSP ---
+def run_video_stream(cap, video_placeholder, alert_banner, log_placeholder, sound_placeholder):
+    stop_btn = st.button("⏹️ Stop Detection")
+
+    while cap.isOpened() and not stop_btn:
+        ret, frame = cap.read()
+        if not ret:
+            break
+
+        frame = cv2.resize(frame, (800, 450))
+        annotated, alerts, fire_detected = process_frame(frame, current_cfg)
+
+        video_placeholder.image(cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB), use_container_width=True)
+
+        if fire_detected:
+            alert_banner.error("🔥 " + " | ".join(alerts))
+        elif alerts:
+            alert_banner.warning("⚠️ " + " | ".join(alerts))
+        else:
+            alert_banner.success("✅ All Monitored Safety Parameters Normal")
+
+        update_alarm_effects(sound_placeholder, fire_detected, len(alerts) > 0 and not fire_detected, enable_sound)
+
+        if alerts:
+            for a in alerts:
+                st.session_state.alert_logs.insert(0, {
+                    "Time": datetime.now().strftime("%H:%M:%S"),
+                    "Violation / Hazard": a
+                })
+            st.session_state.alert_logs = st.session_state.alert_logs[:20]
+
+        if st.session_state.alert_logs:
+            log_placeholder.dataframe(pd.DataFrame(st.session_state.alert_logs), use_container_width=True, hide_index=True)
+
+    update_alarm_effects(sound_placeholder, False, False, False)
+    cap.release()
+
+# --- MODE 1: LIVE CAMERA / CCTV (LOCAL OR RTSP - 0 MB BANDWIDTH) ---
+if input_mode == "Live Camera / CCTV (Local or RTSP)":
+    with col1:
+        st.info("Leave as `0` for your local laptop webcam (0 MB internet used), or paste a CCTV RTSP URL.")
+        cam_source = st.text_input("Camera Index or RTSP URL", value="0")
+        video_placeholder = st.empty()
+    with col2:
+        st.subheader("🚨 Live Safety Alerts")
+        alert_banner = st.empty()
+        log_placeholder = st.empty()
+        sound_placeholder = st.empty()
+
+    if st.button("▶️ Connect & Start Monitoring"):
+        src = int(cam_source) if cam_source.isdigit() else cam_source
+        cap = cv2.VideoCapture(src)
+        if not cap.isOpened():
+            st.error("Could not open camera/RTSP stream. Close other apps using the webcam and try again.")
+        else:
+            run_video_stream(cap, video_placeholder, alert_banner, log_placeholder, sound_placeholder)
+
+# --- MODE 2: LIVE BROWSER VIDEO (FREE GOOGLE STUN) ---
+elif input_mode == "Live Browser Video (Laptop / Webcam)":
     class SafetyVideoProcessor(VideoProcessorBase):
         def __init__(self):
             self.lock = threading.Lock()
@@ -402,17 +471,8 @@ if input_mode == "Live Browser Video (Laptop / Webcam)":
 
     rtc_config = RTCConfiguration({
         "iceServers": [
-            {"urls": ["stun:stun.relay.metered.ca:80"]},
-            {
-                "urls": [
-                    "turn:global.relay.metered.ca:80",
-                    "turn:global.relay.metered.ca:80?transport=tcp",
-                    "turn:global.relay.metered.ca:443",
-                    "turns:global.relay.metered.ca:443?transport=tcp",
-                ],
-                "username": "767c6fe409266e9c694f245c",
-                "credential": "4iYknJRvs5gXAdtR",
-            },
+            {"urls": ["stun:stun.l.google.com:19302"]},
+            {"urls": ["stun:stun1.l.google.com:19302"]},
         ]
     })
 
@@ -421,7 +481,10 @@ if input_mode == "Live Browser Video (Laptop / Webcam)":
             key="safety-live-cam",
             video_processor_factory=SafetyVideoProcessor,
             rtc_configuration=rtc_config,
-            media_stream_constraints={"video": True, "audio": False},
+            media_stream_constraints={
+                "video": {"width": {"ideal": 640}, "height": {"ideal": 360}, "frameRate": {"ideal": 12}},
+                "audio": False,
+            },
             async_processing=True,
         )
         if ctx.video_processor:
@@ -463,45 +526,8 @@ if input_mode == "Live Browser Video (Laptop / Webcam)":
 
         live_alert_panel()
 
-# --- HELPER FOR VIDEO FILE / RTSP ---
-def run_video_stream(cap, video_placeholder, alert_banner, log_placeholder, sound_placeholder):
-    stop_btn = st.button("⏹️ Stop Detection")
-
-    while cap.isOpened() and not stop_btn:
-        ret, frame = cap.read()
-        if not ret:
-            break
-
-        frame = cv2.resize(frame, (800, 450))
-        annotated, alerts, fire_detected = process_frame(frame, current_cfg)
-
-        video_placeholder.image(cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB), use_container_width=True)
-
-        if fire_detected:
-            alert_banner.error("🔥 " + " | ".join(alerts))
-        elif alerts:
-            alert_banner.warning("⚠️ " + " | ".join(alerts))
-        else:
-            alert_banner.success("✅ All Monitored Safety Parameters Normal")
-
-        update_alarm_effects(sound_placeholder, fire_detected, len(alerts) > 0 and not fire_detected, enable_sound)
-
-        if alerts:
-            for a in alerts:
-                st.session_state.alert_logs.insert(0, {
-                    "Time": datetime.now().strftime("%H:%M:%S"),
-                    "Violation / Hazard": a
-                })
-            st.session_state.alert_logs = st.session_state.alert_logs[:20]
-
-        if st.session_state.alert_logs:
-            log_placeholder.dataframe(pd.DataFrame(st.session_state.alert_logs), use_container_width=True, hide_index=True)
-
-    update_alarm_effects(sound_placeholder, False, False, False)
-    cap.release()
-
-# --- MODE 2: UPLOAD VIDEO CLIP ---
-if input_mode == "Upload Video Clip":
+# --- MODE 3: UPLOAD VIDEO CLIP ---
+elif input_mode == "Upload Video Clip":
     with col1:
         uploaded_video = st.file_uploader("Upload Plant CCTV / Safety Clip", type=["mp4", "avi", "mov"])
         video_placeholder = st.empty()
@@ -516,26 +542,6 @@ if input_mode == "Upload Video Clip":
         tfile.write(uploaded_video.read())
         if st.button("▶️ Start AI Safety Analysis"):
             cap = cv2.VideoCapture(tfile.name)
-            run_video_stream(cap, video_placeholder, alert_banner, log_placeholder, sound_placeholder)
-
-# --- MODE 3: LIVE CAMERA / CCTV (LOCAL OR RTSP) ---
-elif input_mode == "Live Camera / CCTV (Local or RTSP)":
-    with col1:
-        st.info("Use `0` for your local laptop webcam, or paste a CCTV URL like `rtsp://user:pass@192.168.1.50:554/stream1`. (Requires running locally on the same network as the camera.)")
-        cam_source = st.text_input("Camera Index or RTSP URL", value="0")
-        video_placeholder = st.empty()
-    with col2:
-        st.subheader("🚨 Live Safety Alerts")
-        alert_banner = st.empty()
-        log_placeholder = st.empty()
-        sound_placeholder = st.empty()
-
-    if st.button("▶️ Connect & Start Monitoring"):
-        src = int(cam_source) if cam_source.isdigit() else cam_source
-        cap = cv2.VideoCapture(src)
-        if not cap.isOpened():
-            st.error("Could not open camera/RTSP stream. Make sure you are running locally and the URL is reachable.")
-        else:
             run_video_stream(cap, video_placeholder, alert_banner, log_placeholder, sound_placeholder)
 
 # --- MODE 4: BROWSER CAMERA SNAPSHOT ---
