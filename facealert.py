@@ -3,8 +3,8 @@ import cv2
 import time
 import smtplib
 import threading
+import numpy as np
 from email.message import EmailMessage
-from deepface import DeepFace
 
 SENDER_EMAIL = "saootya2@gmail.com"
 APP_PASSWORD = "zteo bvxc yvzb rtbb"  # Replace with your 16-char Gmail App Password
@@ -16,13 +16,58 @@ COOLDOWN_SECONDS = 120
 _last_sent = {}
 _busy = False
 _status_text = "Idle — waiting for a violation."
-
 _last_name = ""
+
+# Lightweight OpenCV face detector (no TensorFlow / DeepFace needed)
+_face_cascade = cv2.CascadeClassifier(
+    cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+)
+_known_db = {}
+
+
+def _extract_face_vec(img_bgr):
+    """Extracts a normalized grayscale face vector from an image."""
+    if img_bgr is None or img_bgr.size == 0:
+        return None
+    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+    faces = _face_cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=4, minSize=(30, 30))
+    if len(faces) > 0:
+        x, y, w, h = max(faces, key=lambda f: f[2] * f[3])
+        face_roi = gray[y:y + h, x:x + w]
+    else:
+        # Fallback to upper-center head region of the person crop
+        h, w = gray.shape
+        face_roi = gray[int(h * 0.05):int(h * 0.45), int(w * 0.2):int(w * 0.8)]
+
+    if face_roi.size == 0:
+        return None
+    face_roi = cv2.resize(face_roi, (64, 64))
+    face_roi = cv2.equalizeHist(face_roi)
+    vec = face_roi.flatten().astype(np.float32)
+    norm = np.linalg.norm(vec)
+    return vec / norm if norm > 0 else None
+
+
+def _load_known_faces():
+    """Loads known_faces/*.jpg once into memory."""
+    if _known_db or not os.path.exists(KNOWN_FACES_DIR):
+        return
+    for fname in os.listdir(KNOWN_FACES_DIR):
+        if fname.lower().endswith((".jpg", ".jpeg", ".png")):
+            path = os.path.join(KNOWN_FACES_DIR, fname)
+            img = cv2.imread(path)
+            vec = _extract_face_vec(img)
+            if vec is not None:
+                name = os.path.splitext(fname)[0].title()
+                _known_db[name] = vec
+
+
+def get_alert_status():
+    return _status_text
+
 
 def get_last_detected_name():
     return _last_name
-def get_alert_status():
-    return _status_text
 
 
 def _send_email(person_name, violation, frame_bgr=None):
@@ -54,7 +99,6 @@ def _send_email(person_name, violation, frame_bgr=None):
 
 
 def send_test_email():
-    """Tests Gmail login & delivery immediately."""
     global _status_text
     try:
         _send_email("Test User", "Test Alert (No Image)", None)
@@ -66,24 +110,26 @@ def send_test_email():
 
 
 def _identify_and_email(person_crop, full_frame, violation):
-    global _busy, _status_text
+    global _busy, _status_text, _last_name
     try:
-        _status_text = f"🔍 Violation ({violation}) — Scanning face..."
-        name = "Unknown Person"
+        _load_known_faces()
+        _status_text = f"🔍 Violation ({violation}) — Matching face..."
 
-        if os.path.exists(KNOWN_FACES_DIR) and len(os.listdir(KNOWN_FACES_DIR)) > 0:
-            dfs = DeepFace.find(
-                img_path=person_crop,
-                db_path=KNOWN_FACES_DIR,
-                model_name="SFace",
-                enforce_detection=False,
-                silent=True,
-            )
-            if len(dfs) > 0 and not dfs[0].empty:
-                matched_path = dfs[0].iloc[0]["identity"]
-                name = os.path.splitext(os.path.basename(matched_path))[0].title()
-                global _last_name
+        name = "Unknown Person"
+        vec = _extract_face_vec(person_crop)
+        if vec is not None and _known_db:
+            best_name = None
+            best_score = -1.0
+            for k_name, k_vec in _known_db.items():
+                score = float(np.dot(vec, k_vec))
+                if score > best_score:
+                    best_score = score
+                    best_name = k_name
+            if best_score >= 0.72:
+                name = best_name
+
         _last_name = name
+
         now = time.time()
         if now - _last_sent.get(name, 0) < COOLDOWN_SECONDS:
             _status_text = f"👤 Face: {name} | ⏳ Cooldown active (email already sent recently)"
