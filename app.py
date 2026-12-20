@@ -150,6 +150,9 @@ enable_sound = st.sidebar.checkbox("🔊 Enable Sound Alarm", value=True)
 
 if helmet_model is None:
     st.sidebar.warning("⚠️ `helmet.pt` not found in repo. Using basic fallback until uploaded.")
+else:
+    st.sidebar.caption(f"Helmet model classes: {list(helmet_model.names.values())}")
+
 if fire_model is None:
     st.sidebar.info("ℹ️ `fire.pt` not found. Using built-in flame detector fallback.")
 
@@ -176,7 +179,7 @@ def detect_fire_hsv(frame):
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     boxes = []
     for cnt in contours:
-        if cv2.contourArea(cnt) > 180:  # Catches small/distant flames too
+        if cv2.contourArea(cnt) > 180:
             x, y, bw, bh = cv2.boundingRect(cnt)
             boxes.append((x, y, x + bw, y + bh))
     return boxes
@@ -187,9 +190,7 @@ def process_frame(frame, cfg):
     fire_detected = False
     h, w, _ = frame.shape
 
-    # ==========================================================
     # 1. FIRE DETECTION (Short & Long Range)
-    # ==========================================================
     if cfg["mod_fire"]:
         if fire_model is not None:
             f_imgsz = 960 if cfg["long_range_mode"] else 640
@@ -212,9 +213,7 @@ def process_frame(frame, cfg):
         if fire_detected:
             alerts.append("CRITICAL: Open Flame / Fire Detected!")
 
-    # ==========================================================
     # 2. STAGE 1: PERSON & SHORT-RANGE PHONE DETECTION
-    # ==========================================================
     imgsz_s1 = 960 if cfg["long_range_mode"] else 640
     det_results = det_model.predict(
         frame, imgsz=imgsz_s1, conf=0.35, classes=[0, 67], verbose=False
@@ -229,21 +228,18 @@ def process_frame(frame, cfg):
             persons.append((x1, y1, x2, y2))
         elif cls_id == 67:
             global_phones.append((x1, y1, x2, y2))
-# ==========================================================
+
     # 3. STAGE 2: PERSON CROP FOR HELMET & LONG-RANGE PHONE
-    # ==========================================================
     for (px1, py1, px2, py2) in persons:
         pw, ph = px2 - px1, py2 - py1
         if pw < 15 or ph < 30:
             continue
 
-        # Pad and crop person for close-up inspection
         pad_x, pad_y = int(pw * 0.15), int(ph * 0.15)
         cx1, cy1 = max(0, px1 - pad_x), max(0, py1 - pad_y)
         cx2, cy2 = min(w, px2 + pad_x), min(h, py2 + pad_y)
         person_crop = frame[cy1:cy2, cx1:cx2]
 
-        # Upscale distant (small) person crops so helmets & phones are clear
         scale = 1.0
         if cfg["long_range_mode"] and person_crop.shape[0] < 240:
             scale = 240.0 / max(1, person_crop.shape[0])
@@ -255,24 +251,21 @@ def process_frame(frame, cfg):
         helmet_status = None
         if cfg["mod_ppe"] and cfg["custom_model"] is None:
             if helmet_model is not None:
-                head_crop = crop_infer[:int(crop_infer.shape[0] * 0.55), :]
-                h_res = helmet_model.predict(head_crop, imgsz=320, conf=0.35, verbose=False)[0]
+                h_res = helmet_model.predict(crop_infer, imgsz=416, conf=0.20, verbose=False)[0]
                 has_helmet = False
-                no_helmet = False
                 for hbox in h_res.boxes:
-                    cname = helmet_model.names[int(hbox.cls[0])].lower()
-                    if "no" in cname or "without" in cname or "head" in cname:
-                        no_helmet = True
-                    elif "helmet" in cname or "hardhat" in cname:
+                    cname = helmet_model.names[int(hbox.cls[0])].lower().replace("-", " ").replace("_", " ")
+                    if "no " in cname or "without" in cname or "bare" in cname:
+                        continue
+                    elif any(k in cname for k in ["helmet", "hard hat", "hardhat", "hat", "ppe"]):
                         has_helmet = True
 
-                if has_helmet and not no_helmet:
+                if has_helmet:
                     helmet_status = "HELMET"
                 else:
                     helmet_status = "NO HELMET"
                     alerts.append("PPE Violation: Person Without Helmet")
             else:
-                # Fallback color heuristic if helmet.pt is not uploaded yet
                 head_h = max(10, int(ph * 0.22))
                 head_roi = frame[max(0, py1):min(h, py1 + head_h), max(0, px1):min(w, px2)]
                 if head_roi.size > 0:
@@ -288,14 +281,12 @@ def process_frame(frame, cfg):
         # --- B. MOBILE PHONE CHECK (Short & Long Range) ---
         using_phone = False
         if cfg["mod_bbs"]:
-            # 1) Check Stage-1 global phones overlapping this person
             for (mx1, my1, mx2, my2) in global_phones:
                 if mx1 < px2 and mx2 > px1 and my1 < py2 and my2 > py1:
                     using_phone = True
                     cv2.rectangle(frame, (mx1, my1), (mx2, my2), (0, 165, 255), 2)
                     break
 
-            # 2) Long-range boost: scan upscaled person crop for phone
             if not using_phone and cfg["long_range_mode"]:
                 p_res = det_model.predict(
                     crop_infer, imgsz=320, conf=0.25, classes=[67], verbose=False
@@ -329,9 +320,7 @@ def process_frame(frame, cfg):
         cv2.putText(frame, label_text, (px1, max(20, py1 - 8)),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.55, box_color, 2)
 
-    # ==========================================================
     # 4. POSE ESTIMATION (Ergonomics, Man-Down & Face Blur)
-    # ==========================================================
     if cfg["mod_ergo"] or cfg["mod_bbs"] or cfg["blur_faces"]:
         pose_results = pose_model(frame, conf=0.4, verbose=False)[0]
         if pose_results.keypoints is not None:
@@ -370,9 +359,7 @@ def process_frame(frame, cfg):
 
                     cv2.line(frame, (int(sh_x), int(sh_y)), (int(hip_x), int(hip_y)), line_color, 3)
 
-    # ==========================================================
     # 5. OPTIONAL CUSTOM UPLOADED MODEL
-    # ==========================================================
     if cfg["custom_model"] is not None:
         c_res = cfg["custom_model"](frame, conf=0.35, verbose=False)[0]
         frame = c_res.plot()
