@@ -7,7 +7,9 @@ import tempfile
 import math
 import time
 import threading
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
+
+IST = timezone(timedelta(hours=5, minutes=30))
 from ultralytics import YOLO
 import streamlit.components.v1 as components
 import av
@@ -429,7 +431,7 @@ def run_video_stream(cap, video_placeholder, alert_banner, log_placeholder, soun
         if alerts:
             for a in alerts:
                 st.session_state.alert_logs.insert(0, {
-                    "Time": datetime.now().strftime("%H:%M:%S"),
+                    "Time": datetime.now(IST).strftime("%I:%M:%S %p"),
                     "Violation / Hazard": a
                 })
             st.session_state.alert_logs = st.session_state.alert_logs[:20]
@@ -523,7 +525,7 @@ elif input_mode == "Live Browser Video (Laptop / Webcam)":
                 update_alarm_effects(sound_box, fire_on, other_on, enable_sound)
 
                 if alerts:
-                    now_str = datetime.now().strftime("%H:%M:%S")
+                    now_str = datetime.now(IST).strftime("%I:%M:%S %p")
                     for a in alerts:
                         st.session_state.alert_logs.insert(0, {"Time": now_str, "Violation / Hazard": a})
                     st.session_state.alert_logs = st.session_state.alert_logs[:20]
