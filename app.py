@@ -440,7 +440,7 @@ if input_mode == "Live Browser Video (Laptop / Webcam)":
             key="safety-live-cam",
             video_processor_factory=SafetyVideoProcessor,
             rtc_configuration=rtc_config,
-            media_stream_constraints={"video": {"width": 960, "height": 540}, "audio": False},
+            media_stream_constraints={"video": True, "audio": False},
             async_processing=True,
         )
         if ctx.video_processor:
