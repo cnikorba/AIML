@@ -12,7 +12,7 @@ from ultralytics import YOLO
 import streamlit.components.v1 as components
 import av
 from streamlit_webrtc import webrtc_streamer, VideoProcessorBase, RTCConfiguration
-from facealert import trigger_violation_alert
+from facealert import trigger_violation_alert, get_alert_status, send_test_email
 
 # --- PAGE CONFIG ---
 st.set_page_config(
