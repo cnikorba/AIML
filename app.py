@@ -175,8 +175,8 @@ if custom_model_file is not None:
 # --- FALLBACK FIRE DETECTOR ---
 def detect_fire_hsv(frame):
     hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-    lower_fire = np.array([5, 145, 205], dtype=np.uint8)
-    upper_fire = np.array([28, 255, 255], dtype=np.uint8)
+    lower_fire = np.array([0, 100, 200], dtype=np.uint8)
+    upper_fire = np.array([35, 255, 255], dtype=np.uint8)
     mask = cv2.inRange(hsv, lower_fire, upper_fire)
 
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
@@ -186,7 +186,7 @@ def detect_fire_hsv(frame):
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     boxes = []
     for cnt in contours:
-        if cv2.contourArea(cnt) > 150:
+        if cv2.contourArea(cnt) > 40:
             x, y, bw, bh = cv2.boundingRect(cnt)
             boxes.append((x, y, x + bw, y + bh))
     return boxes
@@ -354,17 +354,19 @@ def process_frame(frame, cfg):
         box_color = (0, 0, 255) if is_violation else (0, 220, 0)
         cv2.rectangle(frame, (px1, py1), (px2, py2), box_color, 2)
 
-        tags = []
+        text_y = max(20, py1 - 8)
+        text_x = px1
         if helmet_status:
-            tags.append(helmet_status)
-        if cfg["mod_bbs"]:
-            tags.append("USING MOBILE" if using_phone else "NO MOBILE")
+            h_color = (0, 0, 255) if helmet_status == "NO HELMET" else (0, 220, 0)
+            cv2.putText(frame, helmet_status, (text_x, text_y),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.55, h_color, 2)
+            text_x += cv2.getTextSize(helmet_status + "  ", cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)[0][0]
 
-        detected_name = get_last_detected_name()
-        prefix = f"{detected_name}: " if (is_violation and detected_name) else ""
-        label_text = prefix + (" | ".join(tags) if tags else "PERSON")
-        cv2.putText(frame, label_text, (px1, max(20, py1 - 8)),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, box_color, 2)
+        if cfg["mod_bbs"]:
+            m_text = "USING MOBILE" if using_phone else "NO MOBILE"
+            m_color = (0, 0, 255) if using_phone else (0, 220, 0)
+            cv2.putText(frame, m_text, (text_x, text_y),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.55, m_color, 2)
 
         # --- TRIGGER FACE-ID EMAIL ALERT ON VIOLATION ---
         if is_violation and cfg["enable_email_alerts"]:
@@ -417,7 +419,7 @@ def run_video_stream(cap, video_placeholder, alert_banner, log_placeholder, soun
         frame = cv2.resize(frame, (800, 450))
         annotated, alerts, fire_detected = process_frame(frame, current_cfg)
 
-        video_placeholder.image(cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB), use_container_width=True)
+        video_placeholder.image(cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB), width="stretch")
 
         if fire_detected:
             alert_banner.error("🔥 " + " | ".join(alerts))
@@ -437,7 +439,7 @@ def run_video_stream(cap, video_placeholder, alert_banner, log_placeholder, soun
             st.session_state.alert_logs = st.session_state.alert_logs[:20]
 
         if st.session_state.alert_logs:
-            log_placeholder.dataframe(pd.DataFrame(st.session_state.alert_logs), use_container_width=True, hide_index=True)
+            log_placeholder.dataframe(pd.DataFrame(st.session_state.alert_logs), width="stretch", hide_index=True)
 
     update_alarm_effects(sound_placeholder, False, False, False)
     cap.release()
@@ -531,7 +533,7 @@ elif input_mode == "Live Browser Video (Laptop / Webcam)":
                     st.session_state.alert_logs = st.session_state.alert_logs[:20]
 
                 if st.session_state.alert_logs:
-                    st.dataframe(pd.DataFrame(st.session_state.alert_logs), use_container_width=True, hide_index=True)
+                    st.dataframe(pd.DataFrame(st.session_state.alert_logs), width="stretch", hide_index=True)
             else:
                 st.info("Click **START** on the video feed to begin live monitoring.")
                 update_alarm_effects(sound_box, False, False, False)
@@ -572,7 +574,7 @@ elif input_mode == "Browser Camera Snapshot":
         frame = cv2.imdecode(file_bytes, 1)
         frame = cv2.resize(frame, (800, 450))
         annotated, alerts, fire_detected = process_frame(frame, current_cfg)
-        video_placeholder.image(cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB), use_container_width=True)
+        video_placeholder.image(cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB), width="stretch")
         if fire_detected:
             alert_banner.error("🔥 " + " | ".join(alerts))
         elif alerts:

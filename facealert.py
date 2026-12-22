@@ -8,12 +8,11 @@ from datetime import datetime, timezone, timedelta
 from email.message import EmailMessage
 
 SENDER_EMAIL = "saootya2@gmail.com"
-APP_PASSWORD = "YOUR_16_CHAR_APP_PASSWORD"  # Replace with your 16-char Gmail App Password
-RECEIVER_EMAIL = "pvkrishna@ntpc.co.in, kssssrinivas@ntpc.co.in"
-
+APP_PASSWORD = "zteo bvxc yvzb rtbb"  # Replace with your 16-char Gmail App Password
+RECEIVER_EMAIL ="pvkrishna@ntpc.co.in, kssssrinivas@ntpc.co.in"
 
 KNOWN_FACES_DIR = "known_faces"
-COOLDOWN_SECONDS = 120
+COOLDOWN_SECONDS = 15
 IST = timezone(timedelta(hours=5, minutes=30))
 
 _last_sent = {}
